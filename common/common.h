@@ -716,6 +716,7 @@ struct common_params {
     bool prefill_assistant = true; // if true, any trailing assistant message will be prefilled into the response
     bool chat_input_special = true; // if false, special tokens in user input are tokenized as plain text
     int sleep_idle_seconds = -1;   // if >0, server will sleep after this many seconds of idle time
+    int gpu_heartbeat_seconds = 0;  // if >0, submit GPU heartbeat every N seconds; 0 = disabled
 
     std::vector<std::string> api_keys;
 
