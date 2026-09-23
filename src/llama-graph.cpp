@@ -4215,6 +4215,15 @@ ggml_tensor * llm_graph_context::build_rs(
     // {state_size, rs_size} -> {state_size, n_rs - i0}
     const int64_t i0 = n_rs - state_copy->ne[0];
 
+    if (in_place && from_cache) {
+        // the states are already in their cache cells: the gather and the move would both be
+        // zero-row, so skip them entirely and read the cache directly (the single-sequence
+        // decode path — the readers still run before the new states are stored over it)
+        ggml_tensor * output_states = ggml_view_2d(ctx0, states, state_size, n_seqs, states->nb[1], rs_head*states->nb[1]);
+        ggml_build_forward_expand(gf, output_states);
+        return output_states;
+    }
+
     ggml_tensor * states_all = ggml_get_rows(ctx0, states, state_copy);
 
     ggml_tensor * output_states;
@@ -4244,7 +4253,6 @@ ggml_tensor * llm_graph_context::build_rs(
 
     return output_states;
 }
-
 static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
            ggml_context * ctx0,
      const llama_ubatch & ubatch,
