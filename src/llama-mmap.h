@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 #include <cstdio>
@@ -40,6 +41,8 @@ struct llama_file {
     size_t read_alignment() const;
     const char * path() const;
     bool has_direct_io() const;
+
+    uint64_t mtime() const;
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;
