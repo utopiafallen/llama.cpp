@@ -111,6 +111,12 @@
 #    define GGML_CUDA_USE_CUB
 #endif  // !defined(GGML_USE_HIP) && (defined(GGML_USE_MUSA) || CUDART_VERSION >= 11070)
 
+// hipCUB (the ROCm SDK port of CUB) provides the large-ncols argsort path on HIP;
+// GGML_CUDA_USE_CUB stays undefined so top-k keeps its dedicated radix path
+#if defined(GGML_USE_HIP)
+#    define GGML_HIP_USE_HIPCUB
+#endif  // defined(GGML_USE_HIP)
+
 // PDL host-side support (cudaLaunchKernelEx) requires CUDART >= 11.8.
 // However, this has been bugged in CTK < 12.3 for MSVC builds, see
 // https://github.com/ggml-org/llama.cpp/pull/22522#discussion_r3302393293
@@ -146,6 +152,9 @@ void ggml_cuda_error(const char * stmt, const char * func, const char * file, in
 
 void ggml_cuda_set_device(int device);
 int ggml_cuda_get_device();
+
+// the per-device shared stream used by the shared compute slab, nullptr when no slab exists
+cudaStream_t ggml_cuda_shared_compute_stream(int device);
 
 #define CUDA_CHECK_GEN(err, success, error_fn)                                      \
      do {                                                                           \

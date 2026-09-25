@@ -240,6 +240,14 @@ struct ggml_backend_cuda_context {
     ~ggml_backend_cuda_context();
 
     cudaStream_t stream(int device, int stream) {
+        // when the shared compute slab is enabled for this device, all owners serialize
+        // their stream 0 work on one per-device stream (any of them may use the slab)
+        if (stream == 0) {
+            cudaStream_t shared_stream = ggml_cuda_shared_compute_stream(device);
+            if (shared_stream != nullptr) {
+                return shared_stream;
+            }
+        }
         if (streams[device][stream] == nullptr) {
             ggml_cuda_set_device(device);
             CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));
