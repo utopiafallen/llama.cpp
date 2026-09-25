@@ -4123,7 +4123,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             if (op->src[0]->type != GGML_TYPE_F32) {
                 return false;
             }
-#ifndef GGML_CUDA_USE_CUB
+#if !defined(GGML_CUDA_USE_CUB) && !defined(GGML_HIP_USE_HIPCUB)
             // bitonic path: the row padded to a power of 2 must fit in an int
             return op->src[0]->ne[0] <= (1 << 30);
 #else
