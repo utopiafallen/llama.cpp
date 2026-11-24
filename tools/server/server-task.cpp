@@ -1713,6 +1713,17 @@ json server_task_result_slot_erase::to_json() {
 }
 
 //
+// server_task_result_slot_delete
+//
+json server_task_result_slot_delete::to_json() {
+    return json {
+        { "id_slot",  id_slot },
+        { "filename", filename },
+        { "deleted",  deleted },
+    };
+}
+
+//
 // server_task_result_get_lora
 //
 
