@@ -18,7 +18,6 @@
 #include "fit.h"
 #include "llama.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
-#include "../../src/llama-mmap.h" // llama_file: cross-platform seek/resize for slot save appendices
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -29,6 +28,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cinttypes>
+#include <cstdio>
+#include <cstdint>
 #include <deque>
 #include <exception>
 #include <memory>
@@ -36,6 +37,76 @@
 #include <random>
 #include <utility>
 #include <fstream>
+#if defined(_WIN32)
+#   include <io.h>
+#else
+#   include <unistd.h>
+#endif
+
+// portable raw file access for the slot save appendices
+// (llama_file is an internal class of the llama library, not exported from the DLL on Windows)
+struct slot_save_file {
+    FILE * f = nullptr;
+
+    ~slot_save_file() {
+        if (f) {
+            fclose(f);
+        }
+    }
+
+    static std::unique_ptr<slot_save_file> open_rw(const std::string & path) {
+        auto r = std::unique_ptr<slot_save_file>(new slot_save_file());
+        r->f = fopen(path.c_str(), "rb+");
+        if (!r->f) {
+            throw std::runtime_error("cannot open " + path);
+        }
+        return r;
+    }
+
+    size_t size() const {
+#if defined(_WIN32)
+        const __int64 cur = _ftelli64(f);
+        if (_fseeki64(f, 0, SEEK_END) != 0) {
+            return 0;
+        }
+        const __int64 end = _ftelli64(f);
+        _fseeki64(f, cur, SEEK_SET);
+        return (size_t) end;
+#else
+        const off_t cur = ftello(f);
+        if (fseeko(f, 0, SEEK_END) != 0) {
+            return 0;
+        }
+        const off_t end = ftello(f);
+        fseeko(f, cur, SEEK_SET);
+        return (size_t) end;
+#endif
+    }
+
+    bool resize(size_t n) const {
+#if defined(_WIN32)
+        return _chsize_s(_fileno(f), (int64_t) n) == 0;
+#else
+        return ftruncate(fileno(f), (off_t) n) == 0;
+#endif
+    }
+
+    bool seek(size_t off) const {
+#if defined(_WIN32)
+        return _fseeki64(f, (__int64) off, SEEK_SET) == 0;
+#else
+        return fseeko(f, (off_t) off, SEEK_SET) == 0;
+#endif
+    }
+
+    bool read_full(void * dst, size_t len) const {
+        return fread(dst, 1, len, f) == len;
+    }
+
+    bool write_all(const void * src, size_t len) const {
+        return fwrite(src, 1, len, f) == len && fflush(f) == 0;
+    }
+};
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -2856,7 +2927,7 @@ private:
 
     // write data[0..size) at file offset base_off in chunks, comparing each chunk
     // against the current file content and writing only the changed ones
-    static size_t slot_ckpt_diff_write(llama_file & f, const uint8_t * data, size_t size, size_t base_off, size_t file_size) {
+    static size_t slot_ckpt_diff_write(slot_save_file & f, const uint8_t * data, size_t size, size_t base_off, size_t file_size) {
         constexpr size_t chunk_size = 16 * 1024 * 1024;
         size_t written = 0;
         std::vector<uint8_t> old;
@@ -2865,12 +2936,14 @@ private:
             const size_t off  = base_off + done;
             old.assign(take, 0);
             if (off < file_size) {
-                f.seek(off, SEEK_SET);
-                f.read_raw(old.data(), take); // reads the available bytes, the rest stays zero
+                if (!f.seek(off) || !f.read_full(old.data(), take)) {
+                    throw std::runtime_error("failed to read the old data");
+                }
             }
             if (memcmp(old.data(), data + done, take) != 0) {
-                f.seek(off, SEEK_SET);
-                f.write_raw(data + done, take);
+                if (!f.seek(off) || !f.write_all(data + done, take)) {
+                    throw std::runtime_error("failed to write the new data");
+                }
                 written += take;
             }
             done += take;
@@ -2936,9 +3009,9 @@ private:
         const size_t idx_off   = kv_base + SLOT_CKPT_HDR_SIZE;
         const size_t slot_off  = idx_off + idx_size;
 
-        std::unique_ptr<struct llama_file> file;
+        std::unique_ptr<slot_save_file> file;
         try {
-            file = std::make_unique<struct llama_file>(filepath.c_str(), "r+b");
+            file = slot_save_file::open_rw(filepath);
         } catch (const std::exception &) {
             SLT_WRN(slot, "failed to open '%s' for the context checkpoint appendix\n", filepath.c_str());
             return false;
@@ -2969,37 +3042,35 @@ private:
                 std::vector<bool> used((size_t) n_max, false);
                 // the previous section's n_tokens -> slot mapping (empty when absent)
                 std::map<int64_t, int> old_slot_of;
-                try {
+                {
                     uint32_t magic = 0, version = 0, n_max_old = 0, count_old = 0;
                     uint64_t record_size_old = 0, section_hash_old = 0;
-                    file->seek(kv_base, SEEK_SET);
-                    file->read_raw(&magic,            sizeof(magic));
-                    file->read_raw(&version,         sizeof(version));
-                    file->read_raw(&n_max_old,       sizeof(n_max_old));
-                    file->read_raw(&record_size_old, sizeof(record_size_old));
-                    file->read_raw(&count_old,       sizeof(count_old));
-                    file->read_raw(&section_hash_old, sizeof(section_hash_old));
-                    if (magic == SLOT_CKPT_MAGIC && version == SLOT_CKPT_VERSION
+                    if (file->seek(kv_base)
+                            && file->read_full(&magic,            sizeof(magic))
+                            && file->read_full(&version,          sizeof(version))
+                            && file->read_full(&n_max_old,        sizeof(n_max_old))
+                            && file->read_full(&record_size_old,  sizeof(record_size_old))
+                            && file->read_full(&count_old,        sizeof(count_old))
+                            && file->read_full(&section_hash_old, sizeof(section_hash_old))
+                            && magic == SLOT_CKPT_MAGIC && version == SLOT_CKPT_VERSION
                             && count_old <= n_max_old && record_size_old > 0) {
                         const size_t idx_off_old  = kv_base + SLOT_CKPT_HDR_SIZE;
                         const size_t slot_off_old = idx_off_old + (size_t) n_max_old * sizeof(uint32_t);
                         std::vector<uint32_t> idx_old((size_t) n_max_old, 0);
-                        file->seek(idx_off_old, SEEK_SET);
-                        file->read_raw(idx_old.data(), idx_old.size() * sizeof(uint32_t));
-                        for (uint32_t i = 0; i < count_old; ++i) {
-                            const uint32_t s = idx_old[i];
-                            if (s >= n_max_old) {
-                                continue;
+                        if (file->seek(idx_off_old) && file->read_full(idx_old.data(), idx_old.size() * sizeof(uint32_t))) {
+                            for (uint32_t i = 0; i < count_old; ++i) {
+                                const uint32_t s = idx_old[i];
+                                if (s >= n_max_old) {
+                                    continue;
+                                }
+                                const size_t rec_off_old = slot_off_old + (size_t) s * record_size_old;
+                                int64_t nt = 0;
+                                if (file->seek(rec_off_old) && file->read_full(&nt, sizeof(nt))) {
+                                    old_slot_of[nt] = (int) s;
+                                }
                             }
-                            const size_t rec_off_old = slot_off_old + (size_t) s * record_size_old;
-                            int64_t nt = 0;
-                            file->seek(rec_off_old, SEEK_SET);
-                            file->read_raw(&nt, sizeof(nt));
-                            old_slot_of[nt] = (int) s;
                         }
                     }
-                } catch (const std::exception &) {
-                    // the previous section is absent or unreadable - start fresh
                 }
                 // pass 1: reuse the slot of a checkpoint that was saved before
                 for (size_t i = 0; i < count; ++i) {
@@ -3221,9 +3292,9 @@ private:
         }
         common_speculative_get_state(spec.get(), slot.id, data_spec);
 
-        std::unique_ptr<struct llama_file> file;
+        std::unique_ptr<slot_save_file> file;
         try {
-            file = std::make_unique<struct llama_file>(filepath.c_str(), "r+b");
+            file = slot_save_file::open_rw(filepath);
         } catch (const std::exception &) {
             SLT_WRN(slot, "failed to open '%s' for the draft state appendix\n", filepath.c_str());
             return false;
@@ -3243,18 +3314,25 @@ private:
             const size_t section_size = 2 * sizeof(uint32_t) + 2 * sizeof(uint64_t) + data_dft.size() + data_spec.size();
             const uint32_t magic   = SLOT_DRAFT_MAGIC;
             const uint32_t version = SLOT_DRAFT_VERSION;
-            file->seek(dft_base, SEEK_SET);
-            file->write_raw(&magic,   sizeof(magic));
-            file->write_raw(&version, sizeof(version));
             const uint64_t len_dft  = data_dft.size();
             const uint64_t len_spec = data_spec.size();
-            file->write_raw(&len_dft,  sizeof(len_dft));
-            if (!data_dft.empty()) {
-                file->write_raw(data_dft.data(), data_dft.size());
+            auto w = [&](const void * p, size_t n) {
+                if (!file->write_all(p, n)) {
+                    throw std::runtime_error("write failed");
+                }
+            };
+            if (!file->seek(dft_base)) {
+                throw std::runtime_error("seek failed");
             }
-            file->write_raw(&len_spec, sizeof(len_spec));
+            w(&magic, sizeof(magic));
+            w(&version, sizeof(version));
+            w(&len_dft, sizeof(len_dft));
+            if (!data_dft.empty()) {
+                w(data_dft.data(), data_dft.size());
+            }
+            w(&len_spec, sizeof(len_spec));
             if (!data_spec.empty()) {
-                file->write_raw(data_spec.data(), data_spec.size());
+                w(data_spec.data(), data_spec.size());
             }
             // last write of the file: drop any stale tail past the section
             if (!file->resize(dft_base + section_size)) {
