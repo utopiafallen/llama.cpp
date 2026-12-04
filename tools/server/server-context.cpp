@@ -2927,7 +2927,7 @@ private:
 
     // write data[0..size) at file offset base_off in chunks, comparing each chunk
     // against the current file content and writing only the changed ones
-    static size_t slot_ckpt_diff_write(slot_save_file & f, const uint8_t * data, size_t size, size_t base_off, size_t file_size) {
+    static size_t slot_section_diff_write(slot_save_file & f, const uint8_t * data, size_t size, size_t base_off, size_t file_size) {
         constexpr size_t chunk_size = 16 * 1024 * 1024;
         size_t written = 0;
         std::vector<uint8_t> old;
@@ -2935,8 +2935,13 @@ private:
             const size_t take = std::min(chunk_size, size - done);
             const size_t off  = base_off + done;
             old.assign(take, 0);
+            // read only what is in the file: a section growing past the old
+            // end of file keeps the missing tail as zeros (new zeros are
+            // covered by the caller's trailing grow resize, non-zeros are
+            // written)
             if (off < file_size) {
-                if (!f.seek(off) || !f.read_full(old.data(), take)) {
+                const size_t avail = std::min(take, file_size - off);
+                if (!f.seek(off) || !f.read_full(old.data(), avail)) {
                     throw std::runtime_error("failed to read the old data");
                 }
             }
@@ -3109,7 +3114,7 @@ private:
                 const uint32_t s = (uint32_t) slots[i];
                 hash = slot_ckpt_fnv1a(hash, &s, sizeof(s));
                 hash = slot_ckpt_fnv1a(hash, rec.data(), rec.size());
-                n_written += slot_ckpt_diff_write(*file, rec.data(), rec.size(), slot_off + (size_t) s * record_size, file_size);
+                n_written += slot_section_diff_write(*file, rec.data(), rec.size(), slot_off + (size_t) s * record_size, file_size);
             }
 
             // index table (FIFO order), then the header last, so a torn write leaves
@@ -3120,7 +3125,7 @@ private:
                     const uint32_t s = (uint32_t) slots[i];
                     memcpy(idx.data() + i * sizeof(s), &s, sizeof(s));
                 }
-                n_written += slot_ckpt_diff_write(*file, idx.data(), idx.size(), idx_off, file_size);
+                n_written += slot_section_diff_write(*file, idx.data(), idx.size(), idx_off, file_size);
 
                 uint8_t hdr[SLOT_CKPT_HDR_SIZE];
                 uint32_t magic   = SLOT_CKPT_MAGIC;
@@ -3134,7 +3139,7 @@ private:
                 memcpy(hdr + 12, &rs,      sizeof(rs));
                 memcpy(hdr + 20, &cnt,     sizeof(cnt));
                 memcpy(hdr + 24, &hash,    sizeof(hash));
-                n_written += slot_ckpt_diff_write(*file, hdr, sizeof(hdr), kv_base, file_size);
+                n_written += slot_section_diff_write(*file, hdr, sizeof(hdr), kv_base, file_size);
             }
         } catch (const std::exception & e) {
             SLT_WRN(slot, "failed to write the context checkpoint appendix to '%s': %s\n", filepath.c_str(), e.what());
@@ -3310,36 +3315,40 @@ private:
                 return true;
             }
 
-            // the section size is fixed by its content
-            const size_t section_size = 2 * sizeof(uint32_t) + 2 * sizeof(uint64_t) + data_dft.size() + data_spec.size();
+            // diff the section in place at its stable base: an unchanged
+            // section writes nothing. an extended draft state still rewrites
+            // its kv part, as the state blob writes all cell metadata before
+            // the kv data, so appending cells shifts the data section
+            const size_t file_size = file->size();
+
             const uint32_t magic   = SLOT_DRAFT_MAGIC;
             const uint32_t version = SLOT_DRAFT_VERSION;
             const uint64_t len_dft  = data_dft.size();
             const uint64_t len_spec = data_spec.size();
-            auto w = [&](const void * p, size_t n) {
-                if (!file->write_all(p, n)) {
-                    throw std::runtime_error("write failed");
-                }
-            };
-            if (!file->seek(dft_base)) {
-                throw std::runtime_error("seek failed");
-            }
-            w(&magic, sizeof(magic));
-            w(&version, sizeof(version));
-            w(&len_dft, sizeof(len_dft));
+
+            uint8_t hdr[2 * sizeof(uint32_t) + sizeof(uint64_t)];
+            memcpy(hdr + 0, &magic,   sizeof(magic));
+            memcpy(hdr + 4, &version, sizeof(version));
+            memcpy(hdr + 8, &len_dft, sizeof(len_dft));
+            n_written += slot_section_diff_write(*file, hdr, sizeof(hdr), dft_base, file_size);
+
             if (!data_dft.empty()) {
-                w(data_dft.data(), data_dft.size());
+                n_written += slot_section_diff_write(*file, data_dft.data(), data_dft.size(), dft_base + sizeof(hdr), file_size);
             }
-            w(&len_spec, sizeof(len_spec));
+
+            std::vector<uint8_t> spec_part(sizeof(uint64_t) + data_spec.size());
+            memcpy(spec_part.data(), &len_spec, sizeof(uint64_t));
             if (!data_spec.empty()) {
-                w(data_spec.data(), data_spec.size());
+                memcpy(spec_part.data() + sizeof(uint64_t), data_spec.data(), data_spec.size());
             }
+            n_written += slot_section_diff_write(*file, spec_part.data(), spec_part.size(), dft_base + sizeof(hdr) + data_dft.size(), file_size);
+
             // last write of the file: drop any stale tail past the section
-            if (!file->resize(dft_base + section_size)) {
+            const size_t section_end = dft_base + sizeof(hdr) + data_dft.size() + spec_part.size();
+            if (file->size() != section_end && !file->resize(section_end)) {
                 SLT_WRN(slot, "failed to resize '%s' for the draft state appendix\n", filepath.c_str());
                 return false;
             }
-            n_written = section_size;
         } catch (const std::exception & e) {
             SLT_WRN(slot, "failed to write the draft state to '%s': %s\n", filepath.c_str(), e.what());
             return false;
