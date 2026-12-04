@@ -4953,7 +4953,9 @@ bool llama_context::state_seq_save_file_diff(
         LLAMA_LOG_ERROR("%s: cannot open '%s': %s\n", __func__, filepath, e.what());
         return false;
     }
-    if (!file->resize((size_t) file_size)) {
+    // grow-only: a diff-eligible file is already sized to the kv section and may hold
+    // appendices (checkpoints / draft state) past file_size, so never shrink it
+    if (file->size() < (size_t) file_size && !file->resize((size_t) file_size)) {
         LLAMA_LOG_ERROR("%s: cannot resize '%s' to %llu bytes\n", __func__, filepath, (unsigned long long) file_size);
         return false;
     }
