@@ -4800,20 +4800,34 @@ size_t llama_context::state_seq_load_file_diff(
 
 // the legacy (v4) seq state serializer - a full rewrite on every save
 size_t llama_context::state_seq_save_file_v4(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count) {
-    llama_file file(filepath, "wb");
+    // grow-only open: the slot save appendices (checkpoint / draft sections)
+    // live past this payload and are diffed against their previous content,
+    // so truncating the file would force a full rewrite of them on every save
+    std::unique_ptr<llama_file> file;
+    try {
+        file = std::make_unique<llama_file>(filepath, "r+b");
+    } catch (const std::exception &) {
+        // only fall back to truncate-create when the file really is absent:
+        // a permission failure must not silently wipe an existing slot save
+        if (FILE * probe = fopen(filepath, "rb")) {
+            fclose(probe);
+            throw;
+        }
+        file = std::make_unique<llama_file>(filepath, "wb");
+    }
 
-    file.write_u32(LLAMA_STATE_SEQ_MAGIC);
-    file.write_u32(LLAMA_STATE_SEQ_VERSION);
+    file->write_u32(LLAMA_STATE_SEQ_MAGIC);
+    file->write_u32(LLAMA_STATE_SEQ_VERSION);
 
     // save the prompt
-    file.write_u32((uint32_t) n_token_count);
-    file.write_raw(tokens, sizeof(llama_token) * n_token_count);
+    file->write_u32((uint32_t) n_token_count);
+    file->write_raw(tokens, sizeof(llama_token) * n_token_count);
 
     // save the context state using stream saving
-    llama_io_write_file io(&file);
+    llama_io_write_file io(file.get());
     state_seq_write_data(io, seq_id, 0);
 
-    const size_t res = file.tell();
+    const size_t res = file->tell();
     GGML_ASSERT(res == sizeof(uint32_t) * 3 + sizeof(llama_token) * n_token_count + io.n_bytes());
 
     return res;
