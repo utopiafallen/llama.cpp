@@ -200,11 +200,12 @@ struct llama_context {
                 size_t   n_token_capacity,
                 size_t * n_token_count_out);
 
-    // v5 (differential) variant of state_seq_load_file; the file header
+    // v5/v6 (differential) variant of state_seq_load_file; the file header
     // (magic + version) has already been consumed by the caller
     size_t state_seq_load_file_diff(
             llama_file &   file,
           llama_seq_id     seq_id,
+            uint32_t       version,
            llama_token *   tokens_out,
                 size_t     n_token_capacity,
                 size_t *   n_token_count_out);

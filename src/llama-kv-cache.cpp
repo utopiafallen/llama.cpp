@@ -2748,12 +2748,12 @@ struct kv_io_read_mem : public llama_io_read_i {
 };
 
 uint32_t llama_kv_cache::state_load_v5(
-        struct llama_file & file,
-        llama_seq_id        dest_seq_id,
-        uint32_t            C,
-        uint32_t            read_count,
-        uint32_t            cell_count,
-        uint64_t *          hash) {
+        struct llama_file &   file,
+        llama_seq_id          dest_seq_id,
+        uint32_t              C,
+        uint32_t              read_count,
+        uint32_t              cell_count,
+        uint64_t *            hash) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return 0;

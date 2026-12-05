@@ -3565,6 +3565,11 @@ public:
         std::vector<llama_kv_cache::save_layout::layer> layers;
         bool v_trans;
         const llama_memory_recurrent::save_layout_recr * recr = nullptr; // null: no recurrent section
+        // the old file (diff source): the (n, hash) pair the no-op fast path
+        // compares the new stream against
+        bool     has_old = false;
+        uint32_t old_n = 0;
+        uint64_t old_hash = 0;
     };
 
     llama_io_write_diff(
@@ -3609,6 +3614,13 @@ public:
             reg_total = 4 * (uint64_t) lay.n_tokens;
             reg_recv = 0;
         }
+
+        prehash = (old != nullptr);
+        if (prehash) {
+            snap0 = { s, reg_off, reg_total, reg_recv,
+                      k_layer, v_layer, range_idx, v_j, v_el,
+                      meta_rec_idx, rec_len };
+        }
     }
 
     ~llama_io_write_diff() {
@@ -3624,12 +3636,35 @@ public:
         hash = seq_diff_fnv1a(hash, p, size);
         n_bytes_valid += size;
 
+        if (prehash) {
+            prehash_buf.insert(prehash_buf.end(), p, p + size);
+            if (prehash_buf.size() <= PREHASH_CAP) {
+                return;
+            }
+            // the stream outgrew the prehash budget; replay it through the
+            // chunk-compare path from the start (the hash was already
+            // extended above, so the replay must not re-hash)
+            prehash = false;
+            n_bytes_written = 0;
+            buf_used = 0;
+            restore_snap();
+            const uint8_t * rp = prehash_buf.data();
+            size_t rs = prehash_buf.size();
+            route(rp, rs);
+            prehash_buf.clear();
+            return;
+        }
+
+        route(p, size);
+    }
+
+    // feed stream bytes into the state machine (no hashing: write() does it)
+    void route(const uint8_t * & p, size_t & size) {
         while (size > 0) {
             if (s == sec::META) {
-                if (meta_feed(p, size)) {
-                    // the whole meta section was consumed
-                    break;
-                }
+                // consumes up to the end of the meta section; on true the
+                // rest of this call (if any) belongs to the next section
+                meta_feed(p, size);
                 continue;
             }
             if (s == sec::END) {
@@ -3676,6 +3711,23 @@ public:
     // flush the final chunk (if any) and verify the stream completed;
     // returns the used_hash
     uint64_t finalize() {
+        if (prehash) {
+            prehash = false;
+            if (lay.has_old && lay.old_n == lay.n_tokens && hash == lay.old_hash) {
+                // the old file already matches this stream: no reads, no writes
+                n_bytes_written = 0;
+                return hash;
+            }
+            // mismatch (or no comparable old header): replay the buffered
+            // stream through the chunk-compare path
+            n_bytes_written = 0;
+            buf_used = 0;
+            restore_snap();
+            const uint8_t * rp = prehash_buf.data();
+            size_t rs = prehash_buf.size();
+            route(rp, rs);
+            prehash_buf.clear();
+        }
         if (s == sec::META) {
             throw std::runtime_error("seq save diff: incomplete meta stream");
         }
@@ -3714,6 +3766,36 @@ private:
     size_t   buf_used = 0;
     uint64_t buf_off  = 0; // file offset where buf[0] lands
 
+    // no-op fast path: when an old file exists, the stream is first buffered
+    // in memory and hashed; if (n, hash) match the old header, the save
+    // skips all old-file reads and writes. A mismatch replays the buffer
+    // through the chunk-compare path (the state cursors are restored first)
+    static constexpr size_t PREHASH_CAP = 1u << 30;
+    bool prehash = false;
+    std::vector<uint8_t> prehash_buf;
+
+    struct snap {
+        sec s;
+        uint64_t reg_off, reg_total, reg_recv;
+        uint32_t k_layer, v_layer, range_idx, v_j, v_el;
+        size_t meta_rec_idx;
+        uint64_t rec_len;
+    };
+    snap snap0;
+    void restore_snap() {
+        s = snap0.s;
+        reg_off = snap0.reg_off;
+        reg_total = snap0.reg_total;
+        reg_recv = snap0.reg_recv;
+        k_layer = snap0.k_layer;
+        v_layer = snap0.v_layer;
+        range_idx = snap0.range_idx;
+        v_j = snap0.v_j;
+        v_el = snap0.v_el;
+        meta_rec_idx = snap0.meta_rec_idx;
+        rec_len = snap0.rec_len;
+    }
+
     sec      s;
     uint64_t reg_off   = 0; // file offset of the current region
     uint64_t reg_total = 0; // region length in bytes
@@ -3744,7 +3826,7 @@ private:
 
     // feed bytes into the meta record parser; returns true when the section
     // is complete (the region was diff-written and s points at the next one)
-    bool meta_feed(const uint8_t * p, size_t & size) {
+    bool meta_feed(const uint8_t * & p, size_t & size) {
         for (;;) {
             if (meta_rec_idx == n_valid) {
                 diff_write_region(meta_region.data(), meta_region.size(), meta_base);
@@ -4592,14 +4674,15 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
             LLAMA_LOG_ERROR("%s: unknown magic for sequence state file: %08x\n", __func__, magic);
             return 0;
         }
-        if (version != LLAMA_STATE_SEQ_VERSION && version != LLAMA_STATE_SEQ_VERSION_DIFF) {
+        if (version != LLAMA_STATE_SEQ_VERSION && version != LLAMA_STATE_SEQ_VERSION_DIFF &&
+            version != LLAMA_STATE_SEQ_VERSION_DIFF2) {
             LLAMA_LOG_ERROR("%s: unknown version for sequence state file: %u\n", __func__, version);
             return 0;
         }
     }
 
-    if (version == LLAMA_STATE_SEQ_VERSION_DIFF) {
-        return state_seq_load_file_diff(file, seq_id, tokens_out, n_token_capacity, n_token_count_out);
+    if (version == LLAMA_STATE_SEQ_VERSION_DIFF || version == LLAMA_STATE_SEQ_VERSION_DIFF2) {
+        return state_seq_load_file_diff(file, seq_id, version, tokens_out, n_token_capacity, n_token_count_out);
     }
 
     // load the prompt
@@ -4642,11 +4725,12 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
     return file.tell();
 }
 
-// load the differential (v5) seq state: capacity-preallocated layout, reads
+// load the differential (v5/v6) seq state: capacity-preallocated layout, reads
 // bounded by min(used, runtime capacity); verifies the trailing used_hash
 size_t llama_context::state_seq_load_file_diff(
         llama_file &   file,
         llama_seq_id   seq_id,
+        uint32_t       version,
         llama_token *  tokens_out,
         size_t         n_token_capacity,
         size_t *       n_token_count_out) {
@@ -4722,12 +4806,19 @@ size_t llama_context::state_seq_load_file_diff(
     }
 
     // the recurrent section (hybrid memory): present in the file whenever the
-    // runtime memory has a storable recurrent part
+    // runtime memory has a storable recurrent part; the file version selects
+    // the layout (v6 = the rs_replay pending rows, v5 = rolling tail only)
     auto * recrm = memory->diff_recurrent();
     const llama_memory_recurrent::save_layout_recr * recr_lay_rt = nullptr;
     llama_memory_recurrent::save_layout_recr recr_lay_rt_st;
     if (recrm) {
         if (recrm->recr_save_layout(C, recr_lay_rt_st)) {
+            const bool c_rows_f = (version == LLAMA_STATE_SEQ_VERSION_DIFF2);
+            if (recr_lay_rt_st.c_rows != c_rows_f) {
+                LLAMA_LOG_ERROR("%s: file version %u does not match the runtime recurrent layout (c_rows = %d)\n",
+                        __func__, version, (int) recr_lay_rt_st.c_rows);
+                return 0;
+            }
             recr_lay_rt = &recr_lay_rt_st;
             expect += recr_lay_rt_st.size();
         } else if (!recrm->is_empty()) {
@@ -4897,23 +4988,22 @@ bool llama_context::state_seq_save_file_diff(
     if (recrm) {
         if (!recrm->recr_save_layout(C, recr_lay_st)) {
             if (!recrm->is_empty()) {
-                // the recurrent state cannot be expressed in the v5 format
-                // (rollback snapshots / rs_replay) - fall back to the legacy save
+                // the recurrent state cannot be expressed in the differential
+                // format (rollback snapshot planes) - fall back to the legacy save
                 LLAMA_LOG_WARN("%s: recurrent state not storable in the differential format - falling back to the legacy format\n", __func__);
                 return false;
             }
         } else {
             const uint32_t recr_ccnt = recrm->recr_cell_count(seq_id);
             if (recr_ccnt != 1) {
-                // the differential format stores exactly one rolling tail
-                // cell per sequence; 0 (released / empty) or >1 (shared
-                // state) falls back to the legacy save
+                // the layout stores exactly one rolling tail cell per
+                // sequence; 0 (released / empty) or >1 (shared state) falls
+                // back to the legacy save
                 LLAMA_LOG_WARN("%s: recurrent cell count %u for seq %d != 1 - falling back to the legacy format\n",
                         __func__, recr_ccnt, (int) seq_id);
                 return false;
-            } else {
-                recr_lay = &recr_lay_st;
             }
+            recr_lay = &recr_lay_st;
         }
     }
 
@@ -4930,7 +5020,12 @@ bool llama_context::state_seq_save_file_diff(
         file_size += recr_lay->size();
     }
 
-    // probe the existing file for a diff-eligible v5 header
+    // the file version: v6 carries the rs_replay pending rows in the
+    // recurrent section
+    const uint32_t file_version = (recr_lay && recr_lay->c_rows)
+        ? LLAMA_STATE_SEQ_VERSION_DIFF2 : LLAMA_STATE_SEQ_VERSION_DIFF;
+
+    // probe the existing file for a diff-eligible header
     bool can_diff = false;
     uint64_t old_file_size = 0;
     uint64_t old_hash = 0;
@@ -4942,7 +5037,7 @@ bool llama_context::state_seq_save_file_diff(
             uint32_t magic = 0;
             uint32_t version = 0;
             if (fread(&magic, 4, 1, fp) == 1 && fread(&version, 4, 1, fp) == 1 &&
-                magic == LLAMA_STATE_SEQ_MAGIC && version == LLAMA_STATE_SEQ_VERSION_DIFF) {
+                magic == LLAMA_STATE_SEQ_MAGIC && version == file_version) {
                 uint64_t fs = 0;
                 uint64_t h = 0;
                 uint32_t c = 0;
@@ -4990,6 +5085,9 @@ bool llama_context::state_seq_save_file_diff(
     iolay.layers = lay.layers;
     iolay.v_trans = lay.v_trans;
     iolay.recr = recr_lay;
+    iolay.has_old = can_diff;
+    iolay.old_n = old_n;
+    iolay.old_hash = old_hash;
 
     llama_io_write_diff io(*file, of.get(), iolay, LLAMA_SEQ_SAVE_DIFF_CHUNK_SIZE);
     io.write(tokens, sizeof(llama_token) * n);
@@ -5004,7 +5102,7 @@ bool llama_context::state_seq_save_file_diff(
     if (!is_noop) {
         file->seek(0, SEEK_SET);
         file->write_u32(LLAMA_STATE_SEQ_MAGIC);
-        file->write_u32(LLAMA_STATE_SEQ_VERSION_DIFF);
+        file->write_u32(file_version);
         file->write_raw(&file_size, 8);
         file->seek(24, SEEK_SET);
         file->write_raw(&C, 4);

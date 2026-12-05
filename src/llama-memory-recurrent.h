@@ -69,16 +69,21 @@ public:
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
     //
-    // differential slot save (seq state v5, see llama-context.cpp)
+    // differential slot save (seq state v5/v6, see llama-context.cpp)
     //
-    // layout of the capacity-sized recurrent section of a v5 slot file:
-    //   [u32 cell_count][C x (i64 pos, u32 n_seq_id=0)][u32 s_trans][u32 n_layer]
+    // layout of the recurrent section of a v6 slot file (c_rows, rs_replay):
+    //   [u32 cell_count][C x (i32 pos, u32 n_seq_id = 0, u32 rs_pend)]
+    //   [u32 s_trans][u32 n_layer]
     //   per layer with r: [i32 r_type][u64 r_row][C rows of r_row bytes]
     //   per layer with p: [u64 p_row][C rows of p_row bytes]
     //   per layer with s: [i32 s_type][u64 s_row][C rows of s_row bytes]
-    // cell i sits at row offset i, so a used [0, n) prefix maps to fixed file
-    // offsets exactly like the attention K/V rows; the rest of the section is
-    // pre-allocated (sparse) and left untouched until a cell becomes valid
+    //   per layer with spk/spv/spgb: [u64 row][C rows] each
+    // cell i sits at row offset i, so the rows map to fixed file offsets
+    // exactly like the attention K/V rows; the rest of the section is
+    // preallocated (sparse) and left untouched until a cell becomes valid
+    //
+    // layout of the recurrent section of a v5 slot file (!c_rows): a single
+    // rolling tail row per layer (the compact v4 stream for one cell)
     struct save_layout_recr {
         struct layer {
             bool      has_r = false;
@@ -89,40 +94,59 @@ public:
             bool      has_s  = false;
             ggml_type s_type = GGML_TYPE_F32;
             uint64_t  s_row  = 0;
+            // rs_replay pending input rows (v6 only): the gdn inputs the
+            // replay re-runs from a restored cell
+            bool      has_spk = false;
+            uint64_t  spk_row = 0;
+            bool      has_spv = false;
+            uint64_t  spv_row = 0;
+            bool      has_spgb = false;
+            uint64_t  spgb_row = 0;
         };
 
         uint32_t              n_layer = 0; // total model layers (nulls kept, like the v4 stream)
         std::vector<layer>    layers;
-        // one meta record per stored cell: (i32 pos, u32 n_seq_id); n_seq_id is
-        // 0 and rs_replay is off in the storable case, so the record is 8 bytes
+        // one meta record per stored cell: (i32 pos, u32 n_seq_id) plus the
+        // rs_pend counter when rs_replay is on; 8 or 12 bytes
         uint32_t              meta_size = 8;
+        // v6 layout: the pending-input rows (spk/spv/spgb) are stored as
+        // well, so the rs_replay state is complete; v5 omits them
+        bool                  c_rows = false;
 
-        // fixed section size (one logical row per layer): the recurrent cache
-        // holds a single rolling state per sequence, not one per position, so
-        // the section does not scale with the capacity
+        // fixed size, independent of the capacity: the section holds one
+        // logical rolling-tail cell per sequence (plus its pending rows in
+        // the v6 layout) at a stable base, so it can be diffed in place
         uint64_t size() const {
             uint64_t res = 4 + meta_size + 8; // cell_count, meta, desc (s_trans, n_layer)
             for (const auto & l : layers) {
                 if (l.has_r) { res += 12 + l.r_row + (l.has_p ? 8 + l.p_row : 0); }
                 if (l.has_s) { res += 12 + l.s_row; }
+                if (c_rows) {
+                    if (l.has_spk)  { res += 8 + l.spk_row; }
+                    if (l.has_spv)  { res += 8 + l.spv_row; }
+                    if (l.has_spgb) { res += 8 + l.spgb_row; }
+                }
             }
             return res;
         }
     };
 
     // fill the recurrent section layout; false when the state is not
-    // storable in the differential format (v1: rs_replay snapshots,
-    // rollback planes, empty cache)
+    // storable in the differential format (rollback snapshot planes without
+    // rs_replay, empty cache). rs_replay is storable in the v6 C-row layout;
+    // everything else uses the v5 one-row layout
     bool recr_save_layout(uint32_t C, save_layout_recr & out) const;
 
     // number of cells holding this sequence's recurrent state; the
     // differential format stores exactly one (the rolling tail)
     uint32_t recr_cell_count(llama_seq_id seq_id) const;
 
-    // differential (v5) load of the recurrent section at recr_base; the
-    // section is the v4 seq stream verbatim (ccnt, meta, desc, rows) and is
-    // fed to state_read(); returns the restored cell count (0 on failure)
-    // and extends *hash over the section bytes
+    // differential load of the recurrent section at recr_base; the section
+    // is the v4 seq stream verbatim (ccnt, meta, desc, rows) and is fed to
+    // state_read() - the v6 layout differs only in the meta record length
+    // (rs_pend) and the trailing pending rows, which state_read() handles
+    // already; returns the restored cell count (0 on failure) and extends
+    // *hash over the section bytes
     uint32_t state_load_v5(struct llama_file & file, llama_seq_id seq_id,
                            uint64_t * hash, uint64_t recr_base);
 
