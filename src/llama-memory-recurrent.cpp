@@ -845,13 +845,12 @@ size_t llama_memory_recurrent::size_p_bytes() const {
 }
 
 bool llama_memory_recurrent::recr_save_layout(uint32_t C, save_layout_recr & out) const {
-    // the differential format stores one logical row per cell at a fixed
-    // offset; rollback snapshot planes (n_rs_seq) and the rs_replay pending
-    // rows are not supported yet - fall back to the legacy format
-    if (rs_replay || n_rs_seq != 0 || size == 0) {
+    if (size == 0 || is_empty()) {
         return false;
     }
-    if (is_empty()) {
+    // rollback snapshot planes without rs_replay widen the tensors and are
+    // not storable in the differential format yet
+    if (!rs_replay && n_rs_seq != 0) {
         return false;
     }
 
@@ -859,6 +858,8 @@ bool llama_memory_recurrent::recr_save_layout(uint32_t C, save_layout_recr & out
 
     out = save_layout_recr{};
     out.n_layer = (uint32_t) n_layer;
+    out.c_rows = rs_replay; // the v6 layout stores the pending rows; rolling-only keeps v5
+    out.meta_size = rs_replay ? 12 : 8; // the rs_replay meta record carries rs_pend
     out.layers.reserve(n_layer);
     for (int32_t il = 0; il < n_layer; ++il) {
         save_layout_recr::layer ll;
@@ -876,6 +877,20 @@ bool llama_memory_recurrent::recr_save_layout(uint32_t C, save_layout_recr & out
             ll.has_s = true;
             ll.s_type = s_l[il]->type;
             ll.s_row  = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
+        }
+        if (rs_replay) {
+            if (spk_l[il] != nullptr) {
+                ll.has_spk = true;
+                ll.spk_row = spk_l[il]->nb[1];
+            }
+            if (spv_l[il] != nullptr) {
+                ll.has_spv = true;
+                ll.spv_row = spv_l[il]->nb[1];
+            }
+            if (spgb_l[il] != nullptr) {
+                ll.has_spgb = true;
+                ll.spgb_row = spgb_l[il]->nb[1];
+            }
         }
         out.layers.push_back(ll);
     }

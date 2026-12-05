@@ -53,6 +53,11 @@
 // chunks in place. the used count in the header bounds the read.
 #define LLAMA_STATE_SEQ_VERSION_DIFF 5
 
+// differential slot save v2: like version 5, but the recurrent section also
+// stores the pending-input rows (spk/spv/spgb) and the per-cell rs_pend
+// counter, so rs_replay (MTP) recurrent memories are storable as well.
+#define LLAMA_STATE_SEQ_VERSION_DIFF2 6
+
 #ifdef __cplusplus
 extern "C" {
 #endif
