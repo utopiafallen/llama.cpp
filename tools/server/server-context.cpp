@@ -3639,6 +3639,7 @@ private:
                     }
 
                     GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
+                    const int64_t t_ser = ggml_time_us();
 
                     // differential save: only the changed bytes are written in
                     // place (the file is preallocated to the KV capacity), so
@@ -3664,6 +3665,7 @@ private:
                         }
                         kv_base = nwrite;
                     }
+                    const int64_t t_kv = ggml_time_us();
 
                     // the checkpoint section has a fixed size (preallocated slots),
                     // which pins the draft appendix base offset between saves
@@ -3675,6 +3677,7 @@ private:
                         send_error(task, "Unable to save slot: incomplete context checkpoints", ERROR_TYPE_SERVER);
                         break;
                     }
+                    const int64_t t_ckpt = ggml_time_us();
 
                     const size_t dft_base = kv_base + ckpt_section_size;
                     size_t nwrite_dft = 0;
@@ -3682,9 +3685,16 @@ private:
                         send_error(task, "Unable to save slot: incomplete draft state", ERROR_TYPE_SERVER);
                         break;
                     }
+                    const int64_t t_draft = ggml_time_us();
 
                     const int64_t t_end = ggml_time_us();
                     const double t_save_ms = (t_end - t_start) / 1000.0;
+                    SLT_TRC(*slot, "slot save timing: total=%7.1f ms | tokens=%5.1f | kv=%7.1f (%zu/%zu B) | ckpt=%6.1f (%zu B) | draft=%5.1f (%zu B)\n",
+                            t_save_ms,
+                            (t_ser - t_start) / 1000.0,
+                            (t_kv - t_ser) / 1000.0, nwrite, kv_base,
+                            (t_ckpt - t_kv) / 1000.0, nwrite_ckpt,
+                            (t_draft - t_ckpt) / 1000.0, nwrite_dft);
 
                     auto res = std::make_unique<server_task_result_slot_save_load>();
                     res->id       = task.id;
@@ -3717,6 +3727,7 @@ private:
                     std::string filepath = task.slot_action.filepath;
 
                     size_t nread = 0;
+                    int64_t t_kv = 0, t_tok = 0;
                     try {
                         size_t n_packed = 0;
                         llama_tokens packed;
@@ -3729,6 +3740,7 @@ private:
                             throw std::runtime_error("No available space in KV cache or invalid slot save file");
                         }
                         packed.resize(n_packed);
+                        t_kv = ggml_time_us();
 
                         server_tokens restored = server_tokens::deserialize(packed, mctx != nullptr);
 
@@ -3742,6 +3754,7 @@ private:
 
                         slot->prompt.clear();
                         slot->prompt.tokens = std::move(restored);
+                        t_tok = ggml_time_us();
                     } catch (const std::exception & err) {
                         slot->prompt_clear();
                         send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
@@ -3750,10 +3763,18 @@ private:
 
                     // nread is the end offset of the llama state payload within the file
                     const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
+                    const int64_t t_ckpt = ggml_time_us();
                     const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
+                    const int64_t t_dft = ggml_time_us();
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
+                    SLT_TRC(*slot, "slot restore timing: total=%7.1f ms | kv=%7.1f (%zu B) | tokens=%5.1f | ckpt=%6.1f (%zu B) | draft=%5.1f (%zu B)\n",
+                            t_restore_ms,
+                            (t_kv - t_start) / 1000.0, nread,
+                            (t_tok - t_kv) / 1000.0,
+                            (t_ckpt - t_tok) / 1000.0, nread_ckpt,
+                            (t_dft - t_ckpt) / 1000.0, nread_dft);
 
                     auto res = std::make_unique<server_task_result_slot_save_load>();
                     res->id       = task.id;

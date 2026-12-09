@@ -3638,7 +3638,11 @@ public:
             reg_recv = 0;
         }
 
-        prehash = (old != nullptr);
+        // the no-op fast path in finalize() only fires when the token count is
+        // unchanged, so the prehash buffer (up to PREHASH_CAP in memory) is only
+        // useful in that case; otherwise the stream is chunk-compared anyway and
+        // the buffer would be a pure copy-through of up to PREHASH_CAP bytes
+        prehash = (old != nullptr) && (lay.old_n == lay.n_tokens);
         if (prehash) {
             snap0 = { s, reg_off, reg_total, reg_recv,
                       k_layer, v_layer, range_idx, v_j, v_el,
@@ -4757,6 +4761,7 @@ size_t llama_context::state_seq_load_file_diff(
         llama_token *  tokens_out,
         size_t         n_token_capacity,
         size_t *       n_token_count_out) {
+    const int64_t t_load0 = ggml_time_us();
     uint64_t file_size = 0;
     uint64_t used_hash = 0;
     uint32_t C = 0;
@@ -4855,6 +4860,7 @@ size_t llama_context::state_seq_load_file_diff(
                 __func__, (unsigned long long) expect, (unsigned long long) file_size);
         return 0;
     }
+    const int64_t t_load_verify = ggml_time_us();
 
     // running hash over the canonical valid stream:
     // [tokens][n_stream][cell_count][compact meta][data ...]
@@ -4870,6 +4876,7 @@ size_t llama_context::state_seq_load_file_diff(
 
     const uint32_t valid = cell_count == 0 ? 0 :
         kvc->state_load_v5(file, seq_id, C, read_count, cell_count, &hash);
+    const int64_t t_load_read = ggml_time_us();
     if (cell_count > 0 && valid == 0) {
         LLAMA_LOG_ERROR("%s: no valid cells in differential seq state file\n", __func__);
         return 0;
@@ -4892,6 +4899,7 @@ size_t llama_context::state_seq_load_file_diff(
             return 0;
         }
     }
+    const int64_t t_load_rcr = ggml_time_us();
 
     // the hash covers the whole canonical stream; it can only be checked
     // when every saved cell was restored (an overlap-only load is partial)
@@ -4908,7 +4916,14 @@ size_t llama_context::state_seq_load_file_diff(
         LLAMA_LOG_WARN("%s: restoring overlap only: %u of %u cells (runtime capacity %u < saved %u); hash not verified\n",
                 __func__, valid, cell_count, C_rt, cell_count);
     }
-
+    const int64_t t_load_end = ggml_time_us();
+    LLAMA_LOG_INFO("%s: seq %d diff load: verify=%6.1f | read=%7.1f | rcr=%5.1f | hashcheck=%4.1f ms | %zu B | cells %u/%u\n",
+            __func__, (int) seq_id,
+            (t_load_verify - t_load0) / 1000.0,
+            (t_load_read - t_load_verify) / 1000.0,
+            (t_load_rcr - t_load_read) / 1000.0,
+            (t_load_end - t_load_rcr) / 1000.0,
+            (size_t) file_size, read_count, cell_count);
     return file_size;
 }
 
@@ -4975,6 +4990,7 @@ bool llama_context::state_seq_save_file_diff(
     if (!kvc) {
         return false;
     }
+    const int64_t t_save0 = ggml_time_us();
 
     llama_kv_cache::save_layout lay;
     if (!kvc->kv_save_layout(seq_id, lay)) {
@@ -5047,6 +5063,7 @@ bool llama_context::state_seq_save_file_diff(
     // recurrent section
     const uint32_t file_version = (recr_lay && recr_lay->c_rows)
         ? LLAMA_STATE_SEQ_VERSION_DIFF2 : LLAMA_STATE_SEQ_VERSION_DIFF;
+    const int64_t t_save_layout = ggml_time_us();
 
     // probe the existing file for a diff-eligible header
     bool can_diff = false;
@@ -5077,6 +5094,7 @@ bool llama_context::state_seq_save_file_diff(
             fclose(fp);
         }
     }
+    const int64_t t_save_probe = ggml_time_us();
 
     std::unique_ptr<struct llama_file> file;
     try {
@@ -5096,6 +5114,7 @@ bool llama_context::state_seq_save_file_diff(
     if (can_diff) {
         of = std::make_unique<struct llama_file>(filepath, "rb");
     }
+    const int64_t t_save_open = ggml_time_us();
 
     llama_io_write_diff::layout iolay;
     iolay.C = C;
@@ -5115,6 +5134,7 @@ bool llama_context::state_seq_save_file_diff(
     llama_io_write_diff io(*file, of.get(), iolay, LLAMA_SEQ_SAVE_DIFF_CHUNK_SIZE);
     io.write(tokens, sizeof(llama_token) * n);
     state_seq_write_data(io, seq_id, 0);
+    const int64_t t_save_write = ggml_time_us();
     const uint64_t used_hash = io.finalize();
     const size_t n_written = io.n_bytes_written;
 
@@ -5140,6 +5160,15 @@ bool llama_context::state_seq_save_file_diff(
         file->seek(16, SEEK_SET);
         file->write_raw(&used_hash, 8);
     }
+    const int64_t t_save_hdr = ggml_time_us();
+    LLAMA_LOG_INFO("%s: seq %d diff save: layout=%6.1f | probe=%5.1f | open=%5.1f | write=%7.1f | hdr=%5.1f ms | wrote %zu/%zu B | noop=%d\n",
+            __func__, (int) seq_id,
+            (t_save_layout - t_save0) / 1000.0,
+            (t_save_probe - t_save_layout) / 1000.0,
+            (t_save_open - t_save_probe) / 1000.0,
+            (t_save_write - t_save_open) / 1000.0,
+            (t_save_hdr - t_save_write) / 1000.0,
+            n_written, (size_t) file_size, (int) is_noop);
 
     if (stats) {
         stats->n_bytes_total   = (size_t) file_size;
