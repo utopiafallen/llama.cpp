@@ -123,12 +123,13 @@ struct seq_diff_hash_state {
 //     them in the same order, so the caller's hash updates stay in canonical
 //     stream order (the worker never touches the hash)
 //
-// LLAMA_SLOT_LOAD_PREFETCH=0 disables the pipeline (synchronous reads)
+// LLAMA_SLOT_LOAD_PREFETCH=0 disables the pipeline (synchronous reads);
+// the save-side callers pass their own env name (LLAMA_SLOT_SAVE_PREFETCH)
 class llama_io_read_prefetch {
 public:
     static constexpr size_t N_SLOTS = 4;
 
-    explicit llama_io_read_prefetch(struct llama_file & file);
+    explicit llama_io_read_prefetch(struct llama_file & file, const char * env = "LLAMA_SLOT_LOAD_PREFETCH");
     ~llama_io_read_prefetch();
 
     llama_io_read_prefetch(const llama_io_read_prefetch &) = delete;
