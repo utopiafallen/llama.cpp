@@ -32,8 +32,8 @@ static size_t now_us() {
     return (size_t) duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
-llama_io_read_prefetch::llama_io_read_prefetch(struct llama_file & file) : f(file) {
-    const char * e = getenv("LLAMA_SLOT_LOAD_PREFETCH");
+llama_io_read_prefetch::llama_io_read_prefetch(struct llama_file & file, const char * env) : f(file) {
+    const char * e = getenv(env);
     on = !(e && atoi(e) == 0);
     slots.resize(N_SLOTS);
     for (size_t i = 0; i < N_SLOTS; ++i) {

@@ -18,7 +18,8 @@
 #include "fit.h"
 #include "llama.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
-#include "../../src/llama-io.h"  // seq_diff_hash_state: fast integrity hash for the checkpoint section
+#include "../../src/llama-io.h"  // seq_diff_hash_state + llama_io_read_prefetch
+#include "../../src/llama-mmap.h" // llama_file: second read-only handle for the prefetch worker
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -2919,33 +2920,78 @@ private:
         return true;
     }
 
-    // write data[0..size) at file offset base_off in chunks, comparing each chunk
-    // against the current file content and writing only the changed ones
-    static size_t slot_section_diff_write(slot_save_file & f, const uint8_t * data, size_t size, size_t base_off, size_t file_size) {
+    // write data[0..size) at file offset base_off in chunks, comparing each
+    // chunk against the current file content and writing only the changed
+    // ones. A worker thread prefetched the old content of the full-read
+    // chunks (those inside the old file) so the next read overlaps the
+    // current chunk's compare + write; the tail at/past the old end of file
+    // is compared against zeros synchronously
+    // LLAMA_SLOT_SAVE_PREFETCH=0 keeps the fully synchronous path
+    static size_t slot_section_diff_write(slot_save_file & f, const std::string & path, const uint8_t * data, size_t size, size_t base_off, size_t file_size) {
         constexpr size_t chunk_size = 16 * 1024 * 1024;
         size_t written = 0;
-        std::vector<uint8_t> old;
+        struct chunk_t { size_t off; size_t take; size_t avail; };
+        std::vector<chunk_t> chunks;
         for (size_t done = 0; done < size; ) {
             const size_t take = std::min(chunk_size, size - done);
             const size_t off  = base_off + done;
-            old.assign(take, 0);
-            // read only what is in the file: a section growing past the old
-            // end of file keeps the missing tail as zeros (new zeros are
-            // covered by the caller's trailing grow resize, non-zeros are
-            // written)
-            if (off < file_size) {
-                const size_t avail = std::min(take, file_size - off);
-                if (!f.seek(off) || !f.read_full(old.data(), avail)) {
+            // a section growing past the old end of file keeps the missing
+            // tail as zeros (new zeros are covered by the caller's trailing
+            // grow resize, non-zeros are written)
+            chunks.push_back({off, take, off < file_size ? std::min(take, file_size - off) : 0});
+            done += take;
+        }
+        size_t n_full = 0;
+        while (n_full < chunks.size() && chunks[n_full].avail == chunks[n_full].take) {
+            ++n_full;
+        }
+        size_t i0 = 0;
+        if (n_full >= 2) {
+            std::unique_ptr<llama_file> rf;
+            try {
+                rf = std::make_unique<llama_file>(path.c_str(), "rb");
+            } catch (const std::exception &) {
+                rf = nullptr; // fall back to the synchronous path
+            }
+            if (rf) {
+                llama_io_read_prefetch pipe(*rf, "LLAMA_SLOT_SAVE_PREFETCH");
+                if (pipe.enabled()) {
+                    int slot = pipe.push(chunks[0].off, chunks[0].take);
+                    for (size_t i = 0; i < n_full; ++i) {
+                        const chunk_t & c = chunks[i];
+                        const size_t d = c.off - base_off;
+                        // queue the next read before processing this chunk
+                        const int next = (i + 1 < n_full) ? pipe.push(chunks[i + 1].off, chunks[i + 1].take) : -1;
+                        pipe.consume(slot, [&](const uint8_t * old, size_t n) {
+                            if (memcmp(old, data + d, n) != 0) {
+                                if (!f.seek(c.off) || !f.write_all(data + d, n)) {
+                                    throw std::runtime_error("failed to write the new data");
+                                }
+                                written += n;
+                            }
+                        });
+                        slot = next;
+                    }
+                    pipe.finish(); // drain, join, rethrow the first error
+                    i0 = n_full;
+                }
+            }
+        }
+        std::vector<uint8_t> old;
+        for (size_t i = i0; i < chunks.size(); ++i) {
+            const chunk_t & c = chunks[i];
+            old.assign(c.take, 0);
+            if (c.avail > 0) {
+                if (!f.seek(c.off) || !f.read_full(old.data(), c.avail)) {
                     throw std::runtime_error("failed to read the old data");
                 }
             }
-            if (memcmp(old.data(), data + done, take) != 0) {
-                if (!f.seek(off) || !f.write_all(data + done, take)) {
+            if (memcmp(old.data(), data + (c.off - base_off), c.take) != 0) {
+                if (!f.seek(c.off) || !f.write_all(data + (c.off - base_off), c.take)) {
                     throw std::runtime_error("failed to write the new data");
                 }
-                written += take;
+                written += c.take;
             }
-            done += take;
         }
         return written;
     }
@@ -3110,7 +3156,7 @@ private:
                 const uint32_t s = (uint32_t) slots[i];
                 hstate.update(&s, sizeof(s));
                 hstate.update(rec.data(), rec.size());
-                n_written += slot_section_diff_write(*file, rec.data(), rec.size(), slot_off + (size_t) s * record_size, file_size);
+                n_written += slot_section_diff_write(*file, filepath, rec.data(), rec.size(), slot_off + (size_t) s * record_size, file_size);
             }
             const uint64_t hash = hstate.final();
 
@@ -3122,7 +3168,7 @@ private:
                     const uint32_t s = (uint32_t) slots[i];
                     memcpy(idx.data() + i * sizeof(s), &s, sizeof(s));
                 }
-                n_written += slot_section_diff_write(*file, idx.data(), idx.size(), idx_off, file_size);
+                n_written += slot_section_diff_write(*file, filepath, idx.data(), idx.size(), idx_off, file_size);
 
                 uint8_t hdr[SLOT_CKPT_HDR_SIZE];
                 uint32_t magic   = SLOT_CKPT_MAGIC;
@@ -3136,7 +3182,7 @@ private:
                 memcpy(hdr + 12, &rs,      sizeof(rs));
                 memcpy(hdr + 20, &cnt,     sizeof(cnt));
                 memcpy(hdr + 24, &hash,    sizeof(hash));
-                n_written += slot_section_diff_write(*file, hdr, sizeof(hdr), kv_base, file_size);
+                n_written += slot_section_diff_write(*file, filepath, hdr, sizeof(hdr), kv_base, file_size);
             }
         } catch (const std::exception & e) {
             SLT_WRN(slot, "failed to write the context checkpoint appendix to '%s': %s\n", filepath.c_str(), e.what());
@@ -3168,6 +3214,9 @@ private:
 
         std::list<std::shared_ptr<common_prompt_checkpoint>> checkpoints;
         size_t n_consumed = 0;
+        bool piped = false;
+        double t_read_ms = 0;
+        double t_apply_ms = 0;
 
         if (version == 2 || version == 3) {
             // v2/v3: fixed layout; the section size is fixed by the header, so the
@@ -3197,38 +3246,104 @@ private:
                 SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
                 return 0;
             }
-            std::vector<uint8_t> rec(record_size);
             std::vector<bool> used((size_t) n_max, false);
+            for (uint32_t i = 0; i < count; ++i) {
+                if (idx[i] >= n_max || used[idx[i]]) {
+                    SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
+                    return 0;
+                }
+                used[idx[i]] = true;
+            }
             seq_diff_hash_state hstate;
             const seq_diff_hash_state::algo_t algo =
                 (version == 2) ? seq_diff_hash_state::algo_t::FNV1A
                                : seq_diff_hash_state::algo_t::XXH3;
             hstate.init(algo);
-            for (uint32_t i = 0; i < count; ++i) {
-                const uint32_t s = idx[i];
-                if (s >= n_max || used[s]) {
-                    SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
-                    return 0;
+            {
+                // the record reads overlap with the per-record hash +
+                // deserialize: the worker reads record i+1 while the main
+                // thread processes record i, so the disk stays busy between
+                // records. The section check above guarantees every record
+                // fits in the file. LLAMA_SLOT_LOAD_PREFETCH=0 (or a failed
+                // open) keeps the synchronous path below
+                std::unique_ptr<llama_file> rf;
+                if (count > 0) {
+                    try {
+                        rf = std::make_unique<llama_file>(filepath.c_str(), "rb");
+                    } catch (const std::exception &) {
+                        rf = nullptr;
+                    }
                 }
-                used[s] = true;
-                hstate.update(&s, sizeof(s));
-                const size_t rec_off = slot_off + (size_t) s * record_size;
-                if (rec_off + record_size > file_size ||
-                    !ifs.seekg((std::streamoff) rec_off) ||
-                    !ifs.read((char *) rec.data(), (std::streamsize) record_size)) {
-                    SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
-                    return 0;
+                if (rf) {
+                    llama_io_read_prefetch pipe(*rf);
+                    if (pipe.enabled()) {
+                        struct pending_t { uint32_t s; int slot; };
+                        std::vector<pending_t> pending;
+                        bool ok = true;
+                        auto process = [&](const pending_t & p, const uint8_t * buf, size_t n) {
+                            hstate.update(&p.s, sizeof(p.s));
+                            hstate.update(buf, n);
+                            auto ckpt = std::make_shared<common_prompt_checkpoint>();
+                            auto & cur = *ckpt;
+                            cur.id_task = -1; // not created by a task - marks a checkpoint restored from a slot file
+                            if (!ckpt_deserialize_record(buf, n, cur) || cur.data_tgt.empty()) {
+                                // a saved checkpoint always holds a target state - an empty blob would roll back without restoring anything
+                                ok = false;
+                            } else {
+                                checkpoints.push_back(std::move(ckpt));
+                            }
+                        };
+                        try {
+                            for (uint32_t i = 0; i < count; ++i) {
+                                const uint32_t s = idx[i];
+                                if (pending.size() == llama_io_read_prefetch::N_SLOTS) {
+                                    const pending_t p = pending.front();
+                                    pending.erase(pending.begin());
+                                    pipe.consume(p.slot, [&](const uint8_t * buf, size_t n) { process(p, buf, n); });
+                                }
+                                pending.push_back({s, pipe.push(slot_off + (size_t) s * record_size, record_size)});
+                            }
+                            while (!pending.empty()) {
+                                const pending_t p = pending.front();
+                                pending.erase(pending.begin());
+                                pipe.consume(p.slot, [&](const uint8_t * buf, size_t n) { process(p, buf, n); });
+                            }
+                        } catch (const std::exception &) {
+                            ok = false;
+                        }
+                        if (!ok) {
+                            SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
+                            return 0;
+                        }
+                        t_read_ms  = pipe.t_read_ms();
+                        t_apply_ms = pipe.t_apply_ms();
+                        piped = true;
+                    }
                 }
-                hstate.update(rec.data(), record_size);
-                auto ckpt = std::make_shared<common_prompt_checkpoint>();
-                auto & cur = *ckpt;
-                cur.id_task = -1; // not created by a task - marks a checkpoint restored from a slot file
-                if (!ckpt_deserialize_record(rec.data(), record_size, cur) || cur.data_tgt.empty()) {
-                    // a saved checkpoint always holds a target state - an empty blob would roll back without restoring anything
-                    SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
-                    return 0;
+            }
+            if (!piped) {
+                std::vector<uint8_t> rec(record_size);
+                for (uint32_t i = 0; i < count; ++i) {
+                    const uint32_t s = idx[i];
+                    hstate.update(&s, sizeof(s));
+                    const size_t rec_off = slot_off + (size_t) s * record_size;
+                    if (rec_off + record_size > file_size ||
+                        !ifs.seekg((std::streamoff) rec_off) ||
+                        !ifs.read((char *) rec.data(), (std::streamsize) record_size)) {
+                        SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
+                        return 0;
+                    }
+                    hstate.update(rec.data(), record_size);
+                    auto ckpt = std::make_shared<common_prompt_checkpoint>();
+                    auto & cur = *ckpt;
+                    cur.id_task = -1; // not created by a task - marks a checkpoint restored from a slot file
+                    if (!ckpt_deserialize_record(rec.data(), record_size, cur) || cur.data_tgt.empty()) {
+                        // a saved checkpoint always holds a target state - an empty blob would roll back without restoring anything
+                        SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
+                        return 0;
+                    }
+                    checkpoints.push_back(std::move(ckpt));
                 }
-                checkpoints.push_back(std::move(ckpt));
             }
             if (hstate.final() != section_hash) {
                 SLT_WRN(slot, "context checkpoint appendix in '%s' failed its integrity check - ignored\n", filepath.c_str());
@@ -3278,7 +3393,13 @@ private:
             }
         }
         slot.prompt.checkpoints.assign(checkpoints.begin(), checkpoints.end());
-        SLT_INF(slot, "restored %zu context checkpoint(s) from '%s'\n", slot.prompt.checkpoints.size(), filepath.c_str());
+        if (piped) {
+            SLT_INF(slot, "restored %zu context checkpoint(s) from '%s' | fetch=%8.1f | set=%8.1f ms\n",
+                    slot.prompt.checkpoints.size(), filepath.c_str(), t_read_ms, t_apply_ms);
+        } else {
+            SLT_INF(slot, "restored %zu context checkpoint(s) from '%s'\n",
+                    slot.prompt.checkpoints.size(), filepath.c_str());
+        }
         return n_consumed;
     }
 
@@ -3332,10 +3453,10 @@ private:
             memcpy(hdr + 0, &magic,   sizeof(magic));
             memcpy(hdr + 4, &version, sizeof(version));
             memcpy(hdr + 8, &len_dft, sizeof(len_dft));
-            n_written += slot_section_diff_write(*file, hdr, sizeof(hdr), dft_base, file_size);
+            n_written += slot_section_diff_write(*file, filepath, hdr, sizeof(hdr), dft_base, file_size);
 
             if (!data_dft.empty()) {
-                n_written += slot_section_diff_write(*file, data_dft.data(), data_dft.size(), dft_base + sizeof(hdr), file_size);
+                n_written += slot_section_diff_write(*file, filepath, data_dft.data(), data_dft.size(), dft_base + sizeof(hdr), file_size);
             }
 
             std::vector<uint8_t> spec_part(sizeof(uint64_t) + data_spec.size());
@@ -3343,7 +3464,7 @@ private:
             if (!data_spec.empty()) {
                 memcpy(spec_part.data() + sizeof(uint64_t), data_spec.data(), data_spec.size());
             }
-            n_written += slot_section_diff_write(*file, spec_part.data(), spec_part.size(), dft_base + sizeof(hdr) + data_dft.size(), file_size);
+            n_written += slot_section_diff_write(*file, filepath, spec_part.data(), spec_part.size(), dft_base + sizeof(hdr) + data_dft.size(), file_size);
 
             // last write of the file: drop any stale tail past the section
             const size_t section_end = dft_base + sizeof(hdr) + data_dft.size() + spec_part.size();
