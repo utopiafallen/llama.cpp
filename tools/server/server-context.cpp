@@ -3851,6 +3851,9 @@ private:
 
                     size_t nread = 0;
                     int64_t t_kv = 0, t_tok = 0;
+                    // a restore that fails only because the save file is absent
+                    // must not clear a prompt whose kv was never touched
+                    const bool file_missing = !std::filesystem::exists(filepath);
                     try {
                         size_t n_packed = 0;
                         llama_tokens packed;
@@ -3879,7 +3882,13 @@ private:
                         slot->prompt.tokens = std::move(restored);
                         t_tok = ggml_time_us();
                     } catch (const std::exception & err) {
-                        slot->prompt_clear();
+                        if (file_missing) {
+                            // the file is absent: the slot's kv was never read,
+                            // keep the prompt cache as-is
+                            SLT_WRN(*slot, "%s", "kv cache file missing, keeping the slot prompt state\n");
+                        } else {
+                            slot->prompt_clear();
+                        }
                         send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
