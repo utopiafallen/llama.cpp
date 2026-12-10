@@ -1,14 +1,22 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <functional>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "xxhash.h" // XXH3_64bits: the SIMD/parallel SOTA integrity hash (v7+)
 
 struct ggml_tensor;
+struct llama_file;
 
 class llama_io_write_i {
 public:
@@ -95,4 +103,94 @@ struct seq_diff_hash_state {
     }
     seq_diff_hash_state(const seq_diff_hash_state &) = delete;
     seq_diff_hash_state & operator=(const seq_diff_hash_state &) = delete;
+};
+
+// ---------------------------------------------------------------------------
+// prefetch ring buffer for the seq state restore (read) path
+// ---------------------------------------------------------------------------
+//
+// The restore serializers (llama_io_read_v5view, llama_io_read_recr_v5)
+// interleave small file reads (headers) with tensor reads (data) and every
+// tensor read ends in a blocking host->device copy (ggml_backend_tensor_set).
+// This class overlaps the file reads with that copy: a single worker thread
+// owns the file handle and fills a ring of slot buffers ahead of the
+// consumer, which drains the items in stream order and does the hash update
+// and tensor_set itself.
+//
+// invariants:
+//   - the worker is the only thread that touches the file handle
+//   - items are filled in the order they are pushed and the consumer drains
+//     them in the same order, so the caller's hash updates stay in canonical
+//     stream order (the worker never touches the hash)
+//
+// LLAMA_SLOT_LOAD_PREFETCH=0 disables the pipeline (synchronous reads)
+class llama_io_read_prefetch {
+public:
+    static constexpr size_t N_SLOTS = 4;
+
+    explicit llama_io_read_prefetch(struct llama_file & file);
+    ~llama_io_read_prefetch();
+
+    llama_io_read_prefetch(const llama_io_read_prefetch &) = delete;
+    llama_io_read_prefetch & operator=(const llama_io_read_prefetch &) = delete;
+
+    bool enabled() const;
+
+    // read `size` bytes at `pos` into the caller's `dst`; blocks until the
+    // worker has read them (used for the small header fields)
+    void read(void * dst, uint64_t pos, size_t size);
+
+    // enqueue a read of `size` bytes at `pos` into a ring slot; returns the
+    // slot index. The worker fills it; the consumer drains with consume()
+    int push(uint64_t pos, size_t size);
+
+    // wait until the pushed slot is filled, run apply(buf, size) on the data
+    // (e.g. hash update + tensor_set) and release the slot
+    void consume(int slot, const std::function<void(const uint8_t *, size_t)> & apply);
+
+    // synchronous read + apply (used when the pipeline is disabled): reads
+    // the bytes and runs apply() on them, no deferral
+    void read_sync(uint64_t pos, size_t size, const std::function<void(const uint8_t *, size_t)> & apply);
+
+    // drain any in-flight reads, join the worker, rethrow the first error;
+    // idempotent
+    void finish();
+
+    double t_read_ms()  const;  // worker file-read time
+    double t_apply_ms() const;  // consumer hash + tensor_set time
+
+private:
+    struct slot_t {
+        uint64_t pos  = 0;
+        size_t   size = 0;
+        bool     ready = false;
+        std::vector<uint8_t> buf;
+    };
+
+    struct llama_file & f;
+
+    bool on       = false;
+    bool finished = false;
+    bool done     = false;  // no more items will be pushed
+
+    std::vector<slot_t> slots;
+    std::vector<int>    free_slots;
+    std::deque<int>     fetch_q;   // slot indices the worker must fill
+    std::vector<uint8_t> temp;     // synchronous (disabled) path
+
+    std::mutex mtx;
+    std::condition_variable cv_worker;  // worker: new item / done / error
+    std::condition_variable cv_slot;    // consumer: slot filled / error
+    std::condition_variable cv_free;    // worker: a slot was released
+    std::exception_ptr eptr;
+
+    std::thread worker;
+
+    size_t t_read_us  = 0;
+    size_t t_apply_us = 0;
+
+    void finish_impl(bool propagate);
+    void worker_loop();
+    void wait_slot(int slot);
+    void release(int slot);
 };

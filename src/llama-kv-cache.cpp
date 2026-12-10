@@ -2546,6 +2546,19 @@ struct llama_io_read_v5view : public llama_io_read_i {
 
     static constexpr size_t CHUNK = 16 * 1024 * 1024;
 
+    // prefetch pipeline: the worker thread reads file chunks into ring
+    // slots; tensor sets are deferred (pending) and applied by flush_pending
+    // (the next field read, the explicit flush or the destructor), so the
+    // worker's read of the next tensor overlaps the main thread's set of
+    // the current one
+    llama_io_read_prefetch pipe;
+    struct pending_t {
+        int           slot;
+        ggml_tensor * tensor;
+        size_t        offset;
+    };
+    std::deque<pending_t> pending;
+
     llama_io_read_v5view(
             struct llama_file & f_,
             uint32_t            C_,
@@ -2556,9 +2569,20 @@ struct llama_io_read_v5view : public llama_io_read_i {
             const std::vector<std::pair<uint32_t, uint32_t>> & ranges_,
             seq_diff_hash_state * hash_)
         : f(f_), C(C_), meta_size(meta_size_), data_base(data_base_), v_trans(v_trans_),
-          layers(layers_), ranges(ranges_), hash(hash_) {
+          layers(layers_), ranges(ranges_), hash(hash_), pipe(f_) {
         field_off = desc_base();
         field_rem = 16;
+    }
+
+    ~llama_io_read_v5view() {
+        // apply the tensor reads the state machine left pending; a failed
+        // load clears the restored cells afterwards, so swallow errors. The
+        // pipe's own destructor joins the worker without rethrowing (a worker
+        // error already surfaced through the consume path)
+        try {
+            flush_pending();
+        } catch (...) {
+        }
     }
 
     uint64_t desc_base() const { return data_base + 4*C + (uint64_t) C * meta_size; }
@@ -2613,6 +2637,7 @@ struct llama_io_read_v5view : public llama_io_read_i {
     }
 
     void read(void * dst, size_t size) override {
+        flush_pending();
         size_t got = 0;
         while (got < size) {
             if (field_rem == 0) {
@@ -2622,14 +2647,28 @@ struct llama_io_read_v5view : public llama_io_read_i {
                 throw std::runtime_error("seq load v5: unexpected trailing read");
             }
             const size_t take = std::min<size_t>(size - got, (size_t) field_rem);
-            f.seek((size_t) field_off, SEEK_SET);
-            f.read_raw((uint8_t *) dst + got, take);
+            pipe.read((uint8_t *) dst + got, field_off, take);
             if (hash) {
                 hash->update((const uint8_t *) dst + got, take);
             }
             field_off += take;
             field_rem -= take;
             got += take;
+        }
+    }
+
+    // apply the deferred tensor reads in stream order (hash update +
+    // tensor_set); the caller's hash stays single-threaded and in order
+    void flush_pending() {
+        while (!pending.empty()) {
+            pending_t p = pending.front();
+            pending.pop_front();
+            pipe.consume(p.slot, [&](const uint8_t * buf, size_t n) {
+                if (hash) {
+                    hash->update(buf, n);
+                }
+                ggml_backend_tensor_set(p.tensor, buf, p.offset, n);
+            });
         }
     }
 
@@ -2698,39 +2737,55 @@ struct llama_io_read_v5view : public llama_io_read_i {
         if (size == 0) {
             return;
         }
+        // walk the source ranges and enqueue the row-aligned file chunks
+        // (capped at CHUNK) for the worker; the hash update and tensor_set
+        // of each chunk are deferred to flush_pending, so the worker's read
+        // of the following data overlaps the main thread's set of this one
+        uint32_t ci   = range_idx;
+        uint32_t cell = cur_cell;
+        const uint64_t row = (ph == ph_t::K) ? layers[L].k_row
+                             : (v_trans ? layers[vL].v_el : layers[vL].v_row);
+        size_t rem  = size;
         size_t done = 0;
-        std::vector<uint8_t> buf;
-        while (done < size) {
-            if (range_idx >= ranges.size()) {
+        while (rem > 0) {
+            if (ci >= ranges.size()) {
                 throw std::runtime_error("seq load v5: ran out of source ranges");
             }
-            const auto & r = ranges[range_idx];
-            const uint64_t row = (ph == ph_t::K) ? layers[L].k_row
-                                 : (v_trans ? layers[vL].v_el : layers[vL].v_row);
-            const uint64_t avail = (uint64_t) (r.second - cur_cell) * row;
-            size_t take = (size_t) std::min<uint64_t>(size - done, avail);
+            const auto & r = ranges[ci];
+            const uint64_t avail = (uint64_t) (r.second - cell) * row;
+            size_t take = (size_t) std::min<uint64_t>(rem, avail);
             if (row <= CHUNK && take > CHUNK) {
                 take = (size_t) (CHUNK / row) * row;
             }
-            const uint64_t pos = data_file_pos(cur_cell);
-            if (buf.size() < take) {
-                buf.resize(take);
+            const uint64_t pos = data_file_pos(cell);
+            if (pipe.enabled()) {
+                if (pending.size() >= llama_io_read_prefetch::N_SLOTS) {
+                    flush_pending();
+                }
+                const int s = pipe.push(pos, take);
+                pending.push_back({s, tensor, offset + done});
+            } else {
+                // the pipeline is disabled: the read is synchronous and there
+                // is no worker to overlap, so apply the set right away
+                pipe.read_sync(pos, take, [&](const uint8_t * buf, size_t n) {
+                    if (hash) {
+                        hash->update(buf, n);
+                    }
+                    ggml_backend_tensor_set(tensor, buf, offset + done, n);
+                });
             }
-            f.seek((size_t) pos, SEEK_SET);
-            f.read_raw(buf.data(), take);
-            if (hash) {
-                hash->update(buf.data(), take);
-            }
-            ggml_backend_tensor_set(tensor, buf.data(), offset + done, take);
-            cur_cell += (uint32_t) (take / row);
             done += take;
-            if (cur_cell == r.second) {
-                ++range_idx;
-                if (range_idx < ranges.size()) {
-                    cur_cell = ranges[range_idx].first;
+            rem  -= take;
+            cell += (uint32_t) (take / row);
+            if (cell == r.second) {
+                ++ci;
+                if (ci < ranges.size()) {
+                    cell = ranges[ci].first;
                 }
             }
         }
+        range_idx = ci;
+        cur_cell  = cell;
         if (ph == ph_t::V && v_trans && range_idx == ranges.size()) {
             // this element row (j) is complete; advance to the next one
             ++v_j;
@@ -2870,9 +2925,16 @@ uint32_t llama_kv_cache::state_load_v5(
                 state_clear(dest_seq_id, strm, sinfo);
                 return 0;
             }
+            // apply the last deferred tensor reads; a failure here is a
+            // restore failure (the catch clears the restored cells)
+            view.flush_pending();
         } catch (const std::exception &) {
             state_clear(dest_seq_id, strm, sinfo);
             return 0;
+        }
+        if (view.pipe.enabled()) {
+            LLAMA_LOG_INFO("%s: fetch=%6.1f | set=%6.1f ms | %u cells\n",
+                    __func__, view.pipe.t_read_ms(), view.pipe.t_apply_ms(), valid_count);
         }
     }
 
