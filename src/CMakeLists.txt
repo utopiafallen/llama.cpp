@@ -58,6 +58,9 @@ set_target_properties(llama PROPERTIES
     MACHO_CURRENT_VERSION 0 # keep macOS linker from seeing oversized version number
     UNITY_BUILD ON
     UNITY_BUILD_BATCH_SIZE 16
+    # tools/server reaches into C++ internals (llama_io_read_prefetch, llama_file);
+    # export all symbols so dependent DLLs can link them when built shared (Windows)
+    WINDOWS_EXPORT_ALL_SYMBOLS ON
 )
 
 # exclude non-model sources from unity build
