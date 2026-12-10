@@ -1478,13 +1478,38 @@ void llama_memory_recurrent::state_clear(llama_seq_id seq_id, uint32_t cell_head
 struct llama_io_read_recr_v5 : public llama_io_read_i {
     struct llama_file *     f;
     seq_diff_hash_state *   hash;
+    uint64_t                base;         // file offset of the section start
     size_t                  size_read = 0;
-    std::vector<uint8_t>    temp_buffer;
 
-    llama_io_read_recr_v5(struct llama_file * file, seq_diff_hash_state * h) : f(file), hash(h) {}
+    // prefetch pipeline (same design as llama_io_read_v5view): the worker
+    // thread reads the file data into ring slots while the tensor sets are
+    // deferred and applied by flush_pending (the next field read, the
+    // explicit flush or the destructor)
+    llama_io_read_prefetch pipe;
+    struct pending_t {
+        int           slot;
+        ggml_tensor * tensor;
+        size_t        offset;
+    };
+    std::deque<pending_t> pending;
+
+    llama_io_read_recr_v5(struct llama_file * file, seq_diff_hash_state * h, uint64_t base_)
+        : f(file), hash(h), base(base_), pipe(*file) {}
+
+    ~llama_io_read_recr_v5() {
+        // apply the tensor reads the state machine left pending; a failed
+        // load clears the restored cells afterwards, so swallow errors. The
+        // pipe's own destructor joins the worker without rethrowing (a worker
+        // error already surfaced through the consume path)
+        try {
+            flush_pending();
+        } catch (...) {
+        }
+    }
 
     void read(void * dst, size_t size) override {
-        f->read_raw(dst, size);
+        flush_pending();
+        pipe.read(dst, base + size_read, size);
         if (hash) {
             hash->update(dst, size);
         }
@@ -1492,12 +1517,41 @@ struct llama_io_read_recr_v5 : public llama_io_read_i {
     }
 
     void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
-        // state_read_data() pulls the rows through read_tensor: fetch the bytes
-        // from the file (hashing them, matching the writer) and stage them into
-        // the tensor
-        temp_buffer.resize(size);
-        read(temp_buffer.data(), size);
-        ggml_backend_tensor_set(tensor, temp_buffer.data(), offset, size);
+        if (size == 0) {
+            return;
+        }
+        if (pipe.enabled()) {
+            if (pending.size() >= llama_io_read_prefetch::N_SLOTS) {
+                flush_pending();
+            }
+            const int s = pipe.push(base + size_read, size);
+            pending.push_back({s, tensor, offset});
+        } else {
+            // the pipeline is disabled: the read is synchronous and there is
+            // no worker to overlap, so apply the set right away
+            pipe.read_sync(base + size_read, size, [&](const uint8_t * buf, size_t n) {
+                if (hash) {
+                    hash->update(buf, n);
+                }
+                ggml_backend_tensor_set(tensor, buf, offset, n);
+            });
+        }
+        size_read += size;
+    }
+
+    // apply the deferred tensor reads in stream order (hash update +
+    // tensor_set); the caller's hash stays single-threaded and in order
+    void flush_pending() {
+        while (!pending.empty()) {
+            pending_t p = pending.front();
+            pending.pop_front();
+            pipe.consume(p.slot, [&](const uint8_t * buf, size_t n) {
+                if (hash) {
+                    hash->update(buf, n);
+                }
+                ggml_backend_tensor_set(p.tensor, buf, p.offset, n);
+            });
+        }
     }
 
     size_t n_bytes() override {
@@ -1517,7 +1571,7 @@ uint32_t llama_memory_recurrent::state_load_v5(
     }
 
     file.seek(recr_base, SEEK_SET);
-    llama_io_read_recr_v5 view(&file, hash);
+    llama_io_read_recr_v5 view(&file, hash, recr_base);
 
     // the section opens with the cell count; a seq save streams exactly the
     // cells holding this seq (one rolling tail cell in the storable case)
@@ -1535,8 +1589,17 @@ uint32_t llama_memory_recurrent::state_load_v5(
     bool res = meta_read;
     try {
         res = res && state_read_data(view, cell_count);
+        if (res) {
+            // apply the last deferred tensor reads; a failure here is a
+            // restore failure (the catch below handles it)
+            view.flush_pending();
+        }
     } catch (...) {
         res = false;
+    }
+    if (res && view.pipe.enabled()) {
+        LLAMA_LOG_INFO("%s: fetch=%6.1f | set=%6.1f ms | %u cells\n",
+                __func__, view.pipe.t_read_ms(), view.pipe.t_apply_ms(), cell_count);
     }
     if (!res) {
         state_clear(seq_id, cell_head, meta_read ? cell_count : 0);
