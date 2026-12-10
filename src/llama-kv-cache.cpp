@@ -2519,17 +2519,19 @@ bool llama_kv_cache::kv_save_layout(llama_seq_id seq_id, save_layout & out) cons
 }
 
 // Serves the v4-style data stream (descriptor + per-layer type/row headers +
-// per-run row data) from a v5 capacity-layout file: the row of cell i sits at
-// row offset i, so a run of cells is served from the file positions of the
-// source ranges covering it. Every served byte is fed into the running hash.
+// per-run row data) from a differential capacity-layout file: the row of cell
+// i sits at row offset i, so a run of cells is served from the file
+// positions of the source ranges covering it. Every served byte is fed into
+// the running hash.
 struct llama_io_read_v5view : public llama_io_read_i {
     struct llama_file & f;
     uint32_t            C;
     uint32_t            meta_size;
+    uint64_t            data_base; // file offset of the token section
     bool                v_trans;
     const std::vector<llama_kv_cache::save_layout::layer> & layers;
     const std::vector<std::pair<uint32_t, uint32_t>> & ranges; // source ranges (valid cells)
-    uint64_t *          hash;
+    seq_diff_hash_state * hash;
 
     enum class ph_t { DESC, K, V, END };
     ph_t     ph = ph_t::DESC;
@@ -2548,17 +2550,18 @@ struct llama_io_read_v5view : public llama_io_read_i {
             struct llama_file & f_,
             uint32_t            C_,
             uint32_t            meta_size_,
+            uint64_t            data_base_,
             bool                v_trans_,
             const std::vector<llama_kv_cache::save_layout::layer> & layers_,
             const std::vector<std::pair<uint32_t, uint32_t>> & ranges_,
-            uint64_t *          hash_)
-        : f(f_), C(C_), meta_size(meta_size_), v_trans(v_trans_),
+            seq_diff_hash_state * hash_)
+        : f(f_), C(C_), meta_size(meta_size_), data_base(data_base_), v_trans(v_trans_),
           layers(layers_), ranges(ranges_), hash(hash_) {
         field_off = desc_base();
         field_rem = 16;
     }
 
-    uint64_t desc_base() const { return 44 + 4*C + (uint64_t) C * meta_size; }
+    uint64_t desc_base() const { return data_base + 4*C + (uint64_t) C * meta_size; }
     uint64_t k_base()    const { return desc_base() + 16; }
     uint64_t v_base() const {
         uint64_t off = k_base();
@@ -2622,7 +2625,7 @@ struct llama_io_read_v5view : public llama_io_read_i {
             f.seek((size_t) field_off, SEEK_SET);
             f.read_raw((uint8_t *) dst + got, take);
             if (hash) {
-                *hash = seq_diff_fnv1a(*hash, (const uint8_t *) dst + got, take);
+                hash->update((const uint8_t *) dst + got, take);
             }
             field_off += take;
             field_rem -= take;
@@ -2716,7 +2719,7 @@ struct llama_io_read_v5view : public llama_io_read_i {
             f.seek((size_t) pos, SEEK_SET);
             f.read_raw(buf.data(), take);
             if (hash) {
-                *hash = seq_diff_fnv1a(*hash, buf.data(), take);
+                hash->update(buf.data(), take);
             }
             ggml_backend_tensor_set(tensor, buf.data(), offset + done, take);
             cur_cell += (uint32_t) (take / row);
@@ -2769,12 +2772,13 @@ struct kv_io_read_mem : public llama_io_read_i {
 };
 
 uint32_t llama_kv_cache::state_load_v5(
-        struct llama_file &   file,
-        llama_seq_id          dest_seq_id,
-        uint32_t              C,
-        uint32_t              read_count,
-        uint32_t              cell_count,
-        uint64_t *            hash) {
+        struct llama_file &     file,
+        llama_seq_id            dest_seq_id,
+        uint32_t                C,
+        uint64_t                data_base,
+        uint32_t                read_count,
+        uint32_t                cell_count,
+        seq_diff_hash_state *   hash) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return 0;
@@ -2796,7 +2800,7 @@ uint32_t llama_kv_cache::state_load_v5(
 
     // read the fixed meta slots for [0, read_count)
     std::vector<uint8_t> slots((size_t) read_count * meta_size);
-    file.seek(44 + 4*C, SEEK_SET);
+    file.seek((size_t) (data_base + 4 * (uint64_t) C), SEEK_SET);
     file.read_raw(slots.data(), slots.size());
 
     // rebuild the compact meta stream + the source ranges
@@ -2829,7 +2833,7 @@ uint32_t llama_kv_cache::state_load_v5(
     }
 
     if (hash) {
-        *hash = seq_diff_fnv1a(*hash, compact.data(), compact.size());
+        hash->update(compact.data(), compact.size());
     }
 
     if (valid_count == 0) {
@@ -2860,7 +2864,7 @@ uint32_t llama_kv_cache::state_load_v5(
     }
 
     {
-        llama_io_read_v5view view(file, C, meta_size, v_trans, lay_layers, src_ranges, hash);
+        llama_io_read_v5view view(file, C, meta_size, data_base, v_trans, lay_layers, src_ranges, hash);
         try {
             if (!state_read_data(view, strm, valid_count, sinfo)) {
                 state_clear(dest_seq_id, strm, sinfo);

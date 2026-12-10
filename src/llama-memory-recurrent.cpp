@@ -1476,17 +1476,17 @@ void llama_memory_recurrent::state_clear(llama_seq_id seq_id, uint32_t cell_head
 // over the bytes read - the section is the v4 seq stream verbatim, so the
 // existing state_read() consumes it unchanged
 struct llama_io_read_recr_v5 : public llama_io_read_i {
-    struct llama_file *  f;
-    uint64_t *           hash;
-    size_t               size_read = 0;
-    std::vector<uint8_t> temp_buffer;
+    struct llama_file *     f;
+    seq_diff_hash_state *   hash;
+    size_t                  size_read = 0;
+    std::vector<uint8_t>    temp_buffer;
 
-    llama_io_read_recr_v5(struct llama_file * file, uint64_t * h) : f(file), hash(h) {}
+    llama_io_read_recr_v5(struct llama_file * file, seq_diff_hash_state * h) : f(file), hash(h) {}
 
     void read(void * dst, size_t size) override {
         f->read_raw(dst, size);
         if (hash) {
-            *hash = seq_diff_fnv1a(*hash, dst, size);
+            hash->update(dst, size);
         }
         size_read += size;
     }
@@ -1506,8 +1506,8 @@ struct llama_io_read_recr_v5 : public llama_io_read_i {
 };
 
 uint32_t llama_memory_recurrent::state_load_v5(
-        struct llama_file & file, llama_seq_id seq_id,
-        uint64_t *          hash, uint64_t recr_base) {
+        struct llama_file &     file, llama_seq_id seq_id,
+        seq_diff_hash_state *   hash, uint64_t recr_base) {
     save_layout_recr lay;
     if (!recr_save_layout(size, lay)) {
         return 0;

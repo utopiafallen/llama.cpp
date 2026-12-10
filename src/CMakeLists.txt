@@ -42,6 +42,7 @@ set(LLAMA_CORE_SOURCES
     llama-vocab.cpp
     unicode-data.cpp
     unicode.cpp
+    ../vendor/hash/xxhash/xxhash.c
 )
 
 add_library(llama
@@ -66,7 +67,7 @@ set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h unicode.h
 configure_file(llama-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/llama-version.h @ONLY)
 
 target_include_directories(llama PRIVATE . ${CMAKE_CURRENT_BINARY_DIR})
-target_include_directories(llama PUBLIC ../include)
+target_include_directories(llama PUBLIC ../include ../vendor/hash/xxhash)
 target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 
 find_package(Threads REQUIRED)

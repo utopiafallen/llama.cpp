@@ -13,6 +13,7 @@ struct llama_hparams;
 struct llama_model;
 struct llama_context;
 struct llama_file;
+struct seq_diff_hash_state;
 
 //
 // llama_kv_cache
@@ -184,17 +185,20 @@ public:
     // layout + valid-cell ranges for the differential save of seq_id; false = unsupported
     bool kv_save_layout(llama_seq_id seq_id, save_layout & out) const;
 
-    // load a v5 (capacity layout) seq state from an already-opened file; the caller
-    // has read the header (C, n, file_size, hash) + tokens and updated *hash over
-    // [tokens][n_stream][cell_count]; on success returns the number of valid cells
-    // restored and appends the compact meta + data bytes to *hash; 0 on failure
+    // load a differential (capacity layout) seq state from an already-opened
+    // file; the caller has read the header (C, n, file_size, hash) + tokens
+    // and updated *hash over [tokens][n_stream][cell_count]; data_base is the
+    // file offset of the token section (44 in v5/v6, after the chunk table in
+    // v7); on success returns the number of valid cells restored and appends
+    // the compact meta + data bytes to *hash; 0 on failure
     uint32_t state_load_v5(
             struct llama_file &  file,
             llama_seq_id         dest_seq_id,
             uint32_t             C,
+            uint64_t             data_base,
             uint32_t             read_count,
             uint32_t             cell_count,
-            uint64_t *           hash);
+            seq_diff_hash_state * hash);
 
     //
     // llama_kv_cache specific API

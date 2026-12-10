@@ -911,7 +911,7 @@ struct case_state_diff_save : ctx_test {
         if (!llama_state_seq_save_file_diff(ctx.get(), path.c_str(), 0, mr.tokens.data(), n_half, &stats2)) {
             return case_result::fail();
         }
-        CTX_REQUIRE(stats2.is_diff == 1, "re-save of an existing v5 file should diff in place");
+        CTX_REQUIRE(stats2.is_diff == 1, "re-save of an existing diff file should diff in place");
         CTX_REQUIRE(stats2.n_bytes_written == 0, "an unchanged re-save must not write a single byte");
         TLOG_INF("%s: unchanged re-save: %zu bytes written\n", __func__, stats2.n_bytes_written);
 
@@ -941,7 +941,7 @@ struct case_state_diff_save : ctx_test {
             llama_tokens tokens_out(n_all);
             size_t n_token_count = 0;
             const size_t nread = llama_state_seq_load_file(ctx.get(), path.c_str(), 0, tokens_out.data(), tokens_out.size(), &n_token_count);
-            CTX_REQUIRE(nread > 0, "loading the v5 file failed");
+            CTX_REQUIRE(nread > 0, "loading the diff file failed");
             CTX_REQUIRE(nread > 0 && n_token_count == n_all, "the loaded token count must match");
             CTX_REQUIRE(nread > 0 && std::equal(tokens_out.begin(), tokens_out.end(), mr.tokens.begin()), "the loaded tokens must match");
         }
@@ -949,7 +949,7 @@ struct case_state_diff_save : ctx_test {
         if (!get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, blob_b)) {
             return case_result::fail();
         }
-        CTX_REQUIRE(blobs_equal(blob_a, blob_b), "the state restored from the v5 file is not byte-identical");
+        CTX_REQUIRE(blobs_equal(blob_a, blob_b), "the state restored from the diff file is not byte-identical");
 
         // 5. a corrupted data byte must be rejected by the used-hash check
         std::vector<uint8_t> data;
@@ -959,8 +959,22 @@ struct case_state_diff_save : ctx_test {
         }
         // flip a byte in the first meta slot (always valid, always inside the
         // hashed region - gap bytes past the used count are intentionally
-        // unhashed, so they must not be used for the corruption test)
-        const size_t pos = 44 + 4 * (size_t) stats3.n_capacity;
+        // unhashed, so they must not be used for the corruption test). the v7
+        // header's chunk table shifts the meta region, so parse it first
+        uint32_t fver = 0;
+        size_t data_base = 44;
+        {
+            std::ifstream f(path, std::ios::binary);
+            f.seekg(4);
+            f.read(reinterpret_cast<char *>(&fver), 4);
+            if (fver == LLAMA_STATE_SEQ_VERSION_DIFF3) {
+                uint32_t n_chunk = 0;
+                f.seekg(44);
+                f.read(reinterpret_cast<char *>(&n_chunk), 4);
+                data_base = 48 + 20 * (size_t) n_chunk;
+            }
+        }
+        const size_t pos = data_base + 4 * (size_t) stats3.n_capacity;
         if (pos < data.size()) {
             data[pos] ^= 0x01;
             std::ofstream f(path, std::ios::binary | std::ios::trunc);
@@ -973,9 +987,9 @@ struct case_state_diff_save : ctx_test {
             llama_tokens tokens_out(n_all);
             size_t n_token_count = 0;
             const size_t nread = llama_state_seq_load_file(ctx.get(), path.c_str(), 0, tokens_out.data(), tokens_out.size(), &n_token_count);
-            CTX_REQUIRE(nread == 0, "restoring a corrupted v5 file must fail");
+            CTX_REQUIRE(nread == 0, "restoring a corrupted diff file must fail");
         }
-        CTX_REQUIRE(llama_memory_seq_pos_max(mem, 0) == -1, "a failed v5 restore must leave the sequence empty");
+        CTX_REQUIRE(llama_memory_seq_pos_max(mem, 0) == -1, "a failed diff restore must leave the sequence empty");
 
         std::remove(path.c_str());
 

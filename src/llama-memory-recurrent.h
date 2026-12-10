@@ -8,6 +8,8 @@
 #include <set>
 #include <vector>
 
+struct seq_diff_hash_state;
+
 //
 // llama_memory_recurrent
 //
@@ -148,7 +150,7 @@ public:
     // already; returns the restored cell count (0 on failure) and extends
     // *hash over the section bytes
     uint32_t state_load_v5(struct llama_file & file, llama_seq_id seq_id,
-                           uint64_t * hash, uint64_t recr_base);
+                           seq_diff_hash_state * hash, uint64_t recr_base);
 
     uint32_t head = 0; // the location where the batch will be placed in the cache (see find_slot())
     uint32_t size = 0; // total number of cells, shared across all sequences
