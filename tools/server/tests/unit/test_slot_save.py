@@ -38,7 +38,10 @@ def test_slot_save_restore():
     assert res.status_code == 200
     assert res.body["n_saved"] == 84
     slot_file = os.path.join(server.slot_save_path, "slot1.bin")
-    assert res.body["n_written"] == os.path.getsize(slot_file)
+    # the file holds the kv state plus the fixed-size checkpoint appendix;
+    # n_written counts the bytes actually written, the zero-padded appendix
+    # slots are not rewritten and not counted
+    assert 0 < res.body["n_written"] <= os.path.getsize(slot_file)
 
     # Since we have cache, this should only process the last tokens
     res = server.make_request("POST", "/completion", data={
@@ -315,7 +318,9 @@ def test_slot_save_restore_with_image(mmproj_server):
     })
     assert res.status_code == 200
     assert res.body["n_restored"] == n_saved
-    assert res.body["n_read"] == n_written
+    # the restore reads the whole kv state and the fixed checkpoint section,
+    # the save wrote only the non-zero parts of it
+    assert res.body["n_read"] >= n_written
 
     # a different image must not reuse the restored image tokens; only the text prefix before the image is common
     res = server.make_request("POST", "/completions", data={
@@ -652,7 +657,10 @@ def test_slot_restore_preserves_context_checkpoints(swa_server, filename):
     assert res.status_code == 200
     assert res.body["n_saved"] > 0
     ckpt_file = os.path.join(server.slot_save_path, filename)
-    assert res.body["n_written"] == os.path.getsize(ckpt_file)
+    # the file holds the kv state plus the fixed-size checkpoint appendix;
+    # n_written counts the bytes actually written, the zero-padded appendix
+    # slots are not rewritten and not counted
+    assert 0 < res.body["n_written"] <= os.path.getsize(ckpt_file)
 
     res = server.make_request("POST", "/completion", data={
         "prompt": "Unrelated text with no common prefix occupies the slot now.",
@@ -676,29 +684,34 @@ def test_slot_restore_preserves_context_checkpoints(swa_server, filename):
     assert res.body["timings"]["prompt_n"] == n_live
 
 
-# checkpoint appendix: magic(4) version(4) count(4), then per checkpoint
-# n_tokens(8) pos_min(4) pos_max(4) and three blobs (target, draft, speculative), each size(8) + data
+# checkpoint appendix (v2/v3, fixed layout): magic(4) version(4) n_max(4)
+# record_size(8) count(4) section_hash(8), then the n_max * u32 index table,
+# then n_max records of record_size each; a record holds n_tokens(8)
+# pos_min(4) pos_max(4) and three blobs (target, draft, speculative), each size(8) + data
 def parse_ckpt_appendix(data):
-    off = data.find(struct.pack("<II", 0x504b4353, 1))
+    off = data.find(struct.pack("<I", 0x504b4353))
     assert off > 0
-    count = struct.unpack_from("<I", data, off + 8)[0]
+    version, n_max, record_size, count, section_hash = struct.unpack_from("<IIQIQ", data, off + 4)
+    assert version in (2, 3)
+    assert 0 < count <= n_max and record_size > 0
+    idx_off = off + 32
+    slots = struct.unpack_from(f"<{n_max}I", data, idx_off)
+    slot_off = idx_off + n_max * 4
     ckpts = []
-    pos = off + 12
-    for _ in range(count):
-        start = pos
-        pos += 16
+    for s in slots[:count]:
+        start = slot_off + s * record_size
+        pos = start + 16
         blobs = []
         for _ in range(3):
             n = struct.unpack_from("<Q", data, pos)[0]
             blobs.append(pos + 8)
             pos += 8 + n
-        ckpts.append((start, pos, blobs[0]))
-    assert pos == len(data)
+        ckpts.append((start, blobs[0]))
     return off, ckpts
 
 
 # a damaged appendix must be ignored, or its checkpoints dropped when they fail to load, without aborting the server
-@pytest.mark.parametrize("damage", ["oversized_blob", "empty_target", "corrupt_state", "many_checkpoints"])
+@pytest.mark.parametrize("damage", ["oversized_blob", "empty_target", "corrupt_state", "bad_hash"])
 def test_slot_restore_damaged_checkpoint_appendix(swa_server, damage):
     server = swa_server
     server.start()
@@ -742,21 +755,19 @@ def test_slot_restore_damaged_checkpoint_appendix(swa_server, damage):
 
     if damage == "oversized_blob":
         # the first target blob declares a size that cannot be allocated, it must be rejected before allocating
-        data = data[:ckpts[0][0] + 16] + struct.pack("<Q", 1 << 62)
+        struct.pack_into("<Q", data, ckpts[0][0] + 16, 1 << 62)
     elif damage == "empty_target":
         # the target blobs are removed and their size set to 0, a valid save never writes an empty target state
-        for start, end, tgt in reversed(ckpts):
-            size = struct.unpack_from("<Q", data, tgt - 8)[0]
-            data = data[:tgt - 8] + struct.pack("<Q", 0) + data[tgt + size:]
+        for start, tgt in ckpts:
+            data[tgt - 8:tgt] = struct.pack("<Q", 0)
     elif damage == "corrupt_state":
         # the sizes are intact, but the target states do not load
-        for _, _, tgt in ckpts:
+        for start, tgt in ckpts:
             struct.pack_into("<I", data, tgt, 0xdeadbeef)
     else:
-        # more than 1024 entries: one-byte fillers that never match go first, the real checkpoints stay last
-        filler = struct.pack("<qiiQBQQ", 0, 0, 1 << 30, 1, 0, 0, 0)
-        data = data[:off + 12] + filler * (1025 - len(ckpts)) + data[off + 12:]
-        struct.pack_into("<I", data, off + 8, 1025)
+        # the section hash no longer matches its records, the integrity check must drop the section
+        h, = struct.unpack_from("<Q", data, off + 24)
+        struct.pack_into("<Q", data, off + 24, h ^ 0xdeadbeef)
 
     with open(path, "wb") as f:
         f.write(data)
@@ -765,8 +776,10 @@ def test_slot_restore_damaged_checkpoint_appendix(swa_server, damage):
         "filename": "ckpt_damaged.bin",
     })
     assert res.status_code == 200
-    if damage in ("oversized_blob", "empty_target"):
-        assert res.body["n_read"] == off
+    # the damaged section is ignored wholesale: n_read stops at the end of the
+    # kv state, and without a checkpoint the slot cannot roll back to the
+    # branch point, so the prompt is reprocessed in full
+    assert res.body["n_read"] == off
 
     res = server.make_request("POST", "/completion", data={
         "prompt": base + "But the second ending was different and sad.",
@@ -774,10 +787,7 @@ def test_slot_restore_damaged_checkpoint_appendix(swa_server, damage):
         "cache_prompt": True,
     })
     assert res.status_code == 200
-    if damage == "many_checkpoints":
-        assert res.body["timings"]["prompt_n"] == n_live
-    else:
-        assert res.body["timings"]["prompt_n"] > n_live
+    assert res.body["timings"]["prompt_n"] > n_live
 
 
 # the draft blobs of the checkpoint appendix are not covered by the main payload checks,

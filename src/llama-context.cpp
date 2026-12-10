@@ -17,6 +17,7 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
@@ -3540,22 +3541,26 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// differential slot save (seq state v5)
+// differential slot save (seq state v5/v6/v7)
 // ---------------------------------------------------------------------------
 //
 // file layout (all little-endian); every section is sized by the capacity C,
 // so every offset is independent of the used token count n:
 //   off  size  field
 //   0    4     magic (LLAMA_STATE_SEQ_MAGIC)
-//   4    4     version (LLAMA_STATE_SEQ_VERSION_DIFF)
+//   4    4     version (5/6/7)
 //   8    8     KV section size (file_size)
-//   16   8     used_hash (FNV-1a64 over the valid stream; written last)
+//   16   8     used_hash (over the valid stream; written last)
 //   24   4     capacity C
 //   28   4     used n
 //   32   4     n_stream
 //   36   4     cell_count (valid cells)
 //   40   4     meta_size (fixed per-cell meta slot)
-//   44   4*C   tokens (valid prefix [0, n))
+//   44   4     chunk table count T (v7; v5/v6 start the token section at 44)
+//   48   20*T  chunk table (v7): per chunk, [u64 hash][u64 file_off][u32 len],
+//              in stream order; a re-save re-hashes each chunk and reuses a
+//              matching entry instead of reading the old chunk
+//   ...  4*C   tokens (valid prefix [0, n))
 //   ...  C*ms  meta slots (slot i is valid iff its n_seq_id != 0)
 //   ...  16    descriptor: v_trans, n_layer, n_rot_k, n_rot_v
 //   ...  ...   per layer: [4B k_type][8B k_row][C x k_row]
@@ -3563,10 +3568,11 @@ private:
 //
 // The serializer emits the regular (v4-style) stream with the valid cells
 // only; llama_io_write_diff maps each byte to its fixed file position and
-// diffs chunk_size (16 MiB) blocks against the existing file, writing only
-// the changed ones in place. The unused tail [n, C) is never emitted and
-// never touched: it stays a sparse hole (or stale data no load will read,
-// since reads are bounded by min(n, C_runtime)).
+// diffs chunk_size (16 MiB) blocks against the old file's chunk table (v7)
+// or its raw bytes (v5/v6), writing only the changed ones in place. The
+// unused tail [n, C) is never emitted and never touched: it stays a sparse
+// hole (or stale data no load will read, since reads are bounded by
+// min(n, C_runtime)).
 //
 // Meta slots: the serializer emits a compact stream of variable-length
 // records (one per valid cell, in cell order). The diff writer buffers it,
@@ -3575,6 +3581,61 @@ private:
 // slots matter: a cell that was valid in an earlier save but became invalid
 // (context compaction, shrink) must read back as invalid, so its slot is
 // rewritten to zero. Slots in [n, C) are never rewritten.
+// the number of diff chunks the state stream produces: every region is
+// split at chunk_size boundaries (the diff writer flushes a chunk when a
+// region completes or the chunk buffer fills), so the count is the sum of
+// the per-region ceil(len / chunk_size)
+static size_t llama_seq_diff_n_chunks(
+        uint32_t                                            n_tokens,
+        uint32_t                                            n_used,
+        uint32_t                                            meta_size,
+        const std::vector<std::pair<uint32_t, uint32_t>> &  ranges,
+        const std::vector<llama_kv_cache::save_layout::layer> & layers,
+        bool                                                v_trans,
+        const llama_memory_recurrent::save_layout_recr *    recr,
+        size_t                                              chunk_size) {
+    auto chunks_of = [chunk_size](uint64_t len) -> size_t {
+        return (len + chunk_size - 1) / chunk_size;
+    };
+    size_t t = 0;
+    if (n_tokens > 0) {
+        t += chunks_of(4 * (uint64_t) n_tokens);
+    }
+    t += chunks_of(4); // n_stream
+    t += chunks_of(4); // cell_count
+    if (n_used > 0) {
+        t += chunks_of((uint64_t) n_used * meta_size);
+    }
+    t += chunks_of(16); // descriptor
+    for (const auto & l : layers) {
+        t += chunks_of(12); // k header
+        for (const auto & r : ranges) {
+            t += chunks_of((uint64_t) (r.second - r.first) * l.k_row);
+        }
+    }
+    for (const auto & l : layers) {
+        if (!l.has_v) {
+            continue;
+        }
+        t += chunks_of(12); // v header
+        for (const auto & r : ranges) {
+            if (v_trans) {
+                for (uint32_t j = 0; j < l.n_embd_v_gqa; ++j) {
+                    t += chunks_of((uint64_t) (r.second - r.first) * l.v_el);
+                }
+            } else {
+                t += chunks_of((uint64_t) (r.second - r.first) * l.v_row);
+            }
+        }
+    }
+    if (recr) {
+        t += chunks_of(recr->size());
+    }
+    return t;
+}
+
+// the chunk table entry, packed as 20 bytes on disk (u64 u64 u32):
+// [xxh3 hash][file_off][len]
 class llama_io_write_diff : public llama_io_write_i {
 public:
     struct layout {
@@ -3588,11 +3649,9 @@ public:
         std::vector<llama_kv_cache::save_layout::layer> layers;
         bool v_trans;
         const llama_memory_recurrent::save_layout_recr * recr = nullptr; // null: no recurrent section
-        // the old file (diff source): the (n, hash) pair the no-op fast path
-        // compares the new stream against
-        bool     has_old = false;
-        uint32_t old_n = 0;
-        uint64_t old_hash = 0;
+        // the old file's chunk table (v7 header): a matching (file_off, len)
+        // with an equal hash skips the old-file read for that chunk
+        std::vector<std::array<uint64_t, 3>> old_table;
     };
 
     llama_io_write_diff(
@@ -3605,10 +3664,17 @@ public:
         , lay(lay)
         , chunk_size(chunk_size)
         , old_size(old ? old->size() : 0)
-        , hash(0xcbf29ce484222325ULL)
         , buf(new uint8_t[chunk_size])
         , oldbuf(new uint8_t[chunk_size]) {
-        meta_base = 44 + 4 * (uint64_t) lay.C;
+        hash.init(seq_diff_hash_state::algo_t::XXH3);
+        const size_t n_chunks = llama_seq_diff_n_chunks(
+                lay.n_tokens, lay.n_used, lay.meta_size, lay.ranges, lay.layers,
+                lay.v_trans, lay.recr, chunk_size);
+        // the chunk table (v7 header) sits right after the fixed 48-byte
+        // header; the data region starts after it
+        data_base = 48 + 20 * (uint64_t) n_chunks;
+        table.reserve(n_chunks);
+        meta_base = data_base + 4 * (uint64_t) lay.C;
         desc_base = meta_base + (uint64_t) lay.C * lay.meta_size;
         k_base    = desc_base + 16;
         v_base    = k_base;
@@ -3633,20 +3699,9 @@ public:
             reg_recv = 0;
         } else {
             s = sec::TOKENS;
-            reg_off = 44;
+            reg_off = data_base;
             reg_total = 4 * (uint64_t) lay.n_tokens;
             reg_recv = 0;
-        }
-
-        // the no-op fast path in finalize() only fires when the token count is
-        // unchanged, so the prehash buffer (up to PREHASH_CAP in memory) is only
-        // useful in that case; otherwise the stream is chunk-compared anyway and
-        // the buffer would be a pure copy-through of up to PREHASH_CAP bytes
-        prehash = (old != nullptr) && (lay.old_n == lay.n_tokens);
-        if (prehash) {
-            snap0 = { s, reg_off, reg_total, reg_recv,
-                      k_layer, v_layer, range_idx, v_j, v_el,
-                      meta_rec_idx, rec_len };
         }
     }
 
@@ -3660,28 +3715,8 @@ public:
 
     void write(const void * src, size_t size) override {
         const uint8_t * p = (const uint8_t *) src;
-        hash = seq_diff_fnv1a(hash, p, size);
+        hash.update(p, size);
         n_bytes_valid += size;
-
-        if (prehash) {
-            prehash_buf.insert(prehash_buf.end(), p, p + size);
-            if (prehash_buf.size() <= PREHASH_CAP) {
-                return;
-            }
-            // the stream outgrew the prehash budget; replay it through the
-            // chunk-compare path from the start (the hash was already
-            // extended above, so the replay must not re-hash)
-            prehash = false;
-            n_bytes_written = 0;
-            buf_used = 0;
-            restore_snap();
-            const uint8_t * rp = prehash_buf.data();
-            size_t rs = prehash_buf.size();
-            route(rp, rs);
-            prehash_buf.clear();
-            return;
-        }
-
         route(p, size);
     }
 
@@ -3738,23 +3773,6 @@ public:
     // flush the final chunk (if any) and verify the stream completed;
     // returns the used_hash
     uint64_t finalize() {
-        if (prehash) {
-            prehash = false;
-            if (lay.has_old && lay.old_n == lay.n_tokens && hash == lay.old_hash) {
-                // the old file already matches this stream: no reads, no writes
-                n_bytes_written = 0;
-                return hash;
-            }
-            // mismatch (or no comparable old header): replay the buffered
-            // stream through the chunk-compare path
-            n_bytes_written = 0;
-            buf_used = 0;
-            restore_snap();
-            const uint8_t * rp = prehash_buf.data();
-            size_t rs = prehash_buf.size();
-            route(rp, rs);
-            prehash_buf.clear();
-        }
         if (s == sec::META) {
             throw std::runtime_error("seq save diff: incomplete meta stream");
         }
@@ -3765,10 +3783,12 @@ public:
         if (s != sec::END) {
             throw std::runtime_error("seq save diff: incomplete state stream");
         }
-        return hash;
+        return hash.final();
     }
 
     size_t n_bytes_written = 0;
+    uint64_t data_base = 0; // file offset of the token section (after the v7 table)
+    const std::vector<std::array<uint64_t, 3>> & chunk_table() const { return table; }
 
 private:
     enum class sec { TOKENS, NSTREAM, CCOUNT, META, DESC, KH, KD, VH, VD, RCR, END };
@@ -3785,7 +3805,7 @@ private:
     uint64_t v_base;
     uint64_t recr_base;
 
-    uint64_t hash;
+    seq_diff_hash_state hash;
     size_t   n_bytes_valid = 0;
 
     uint8_t * buf;       // new-bytes chunk buffer
@@ -3793,35 +3813,8 @@ private:
     size_t   buf_used = 0;
     uint64_t buf_off  = 0; // file offset where buf[0] lands
 
-    // no-op fast path: when an old file exists, the stream is first buffered
-    // in memory and hashed; if (n, hash) match the old header, the save
-    // skips all old-file reads and writes. A mismatch replays the buffer
-    // through the chunk-compare path (the state cursors are restored first)
-    static constexpr size_t PREHASH_CAP = 1u << 30;
-    bool prehash = false;
-    std::vector<uint8_t> prehash_buf;
-
-    struct snap {
-        sec s;
-        uint64_t reg_off, reg_total, reg_recv;
-        uint32_t k_layer, v_layer, range_idx, v_j, v_el;
-        size_t meta_rec_idx;
-        uint64_t rec_len;
-    };
-    snap snap0;
-    void restore_snap() {
-        s = snap0.s;
-        reg_off = snap0.reg_off;
-        reg_total = snap0.reg_total;
-        reg_recv = snap0.reg_recv;
-        k_layer = snap0.k_layer;
-        v_layer = snap0.v_layer;
-        range_idx = snap0.range_idx;
-        v_j = snap0.v_j;
-        v_el = snap0.v_el;
-        meta_rec_idx = snap0.meta_rec_idx;
-        rec_len = snap0.rec_len;
-    }
+    // the new chunk table, in stream order, written into the v7 header
+    std::vector<std::array<uint64_t, 3>> table;
 
     sec      s;
     uint64_t reg_off   = 0; // file offset of the current region
@@ -3904,14 +3897,31 @@ private:
 
     uint64_t rec_len = 0;
 
-    // diff buf[0..buf_used) against the old file at buf_off; write if changed
+    // diff buf[0..buf_used) against the old file at buf_off. A chunk table
+    // entry with a matching (file_off, len) and an equal hash skips the old
+    // read entirely; without a matching entry the old bytes are read and
+    // compared
     void flush_chunk() {
         if (buf_used == 0) {
             return;
         }
-        // compare against the old file contents; old bytes past the old file
-        // size (or when there is no old file) are treated as zeros, so the
-        // buffer is pre-zeroed and only the overlap is read
+        const uint64_t h = XXH3_64bits(buf, buf_used);
+        table.push_back({ h, buf_off, (uint32_t) buf_used });
+        for (const auto & e : lay.old_table) {
+            if (e[1] == buf_off && e[2] == (uint64_t) buf_used) {
+                if (e[0] != h) {
+                    // the chunk changed: rewrite it in place
+                    dst.seek(buf_off, SEEK_SET);
+                    dst.write_raw(buf, buf_used);
+                    n_bytes_written += buf_used;
+                }
+                buf_used = 0;
+                return;
+            }
+        }
+        // no matching old entry (no old file, or shifted boundaries): old
+        // bytes past the old file size are treated as zeros, so the buffer is
+        // pre-zeroed and only the overlap is read
         memset(oldbuf, 0, buf_used);
         if (old != nullptr && buf_off < old_size) {
             const size_t n_overlap = std::min(buf_used, old_size - buf_off);
@@ -4701,14 +4711,14 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
             LLAMA_LOG_ERROR("%s: unknown magic for sequence state file: %08x\n", __func__, magic);
             return 0;
         }
-        if (version != LLAMA_STATE_SEQ_VERSION && version != LLAMA_STATE_SEQ_VERSION_DIFF &&
-            version != LLAMA_STATE_SEQ_VERSION_DIFF2) {
+        if (version != LLAMA_STATE_SEQ_VERSION &&
+            (version < LLAMA_STATE_SEQ_VERSION_DIFF || version > LLAMA_STATE_SEQ_VERSION_DIFF3)) {
             LLAMA_LOG_ERROR("%s: unknown version for sequence state file: %u\n", __func__, version);
             return 0;
         }
     }
 
-    if (version == LLAMA_STATE_SEQ_VERSION_DIFF || version == LLAMA_STATE_SEQ_VERSION_DIFF2) {
+    if (version >= LLAMA_STATE_SEQ_VERSION_DIFF && version <= LLAMA_STATE_SEQ_VERSION_DIFF3) {
         return state_seq_load_file_diff(file, seq_id, version, tokens_out, n_token_capacity, n_token_count_out);
     }
 
@@ -4752,8 +4762,9 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
     return file.tell();
 }
 
-// load the differential (v5/v6) seq state: capacity-preallocated layout, reads
-// bounded by min(used, runtime capacity); verifies the trailing used_hash
+// load the differential (v5/v6/v7) seq state: capacity-preallocated layout,
+// reads bounded by min(used, runtime capacity); verifies the trailing
+// used_hash; the v7 header's chunk table is ignored by the load
 size_t llama_context::state_seq_load_file_diff(
         llama_file &   file,
         llama_seq_id   seq_id,
@@ -4810,7 +4821,21 @@ size_t llama_context::state_seq_load_file_diff(
     file.read_raw(&cell_count, 4);
     file.read_raw(&meta_size_f, 4);
 
-    file.seek(44, SEEK_SET);
+    // the v7 header carries the chunk table right after the fixed header; the
+    // table is ignored by the load, only its size shifts the data region
+    uint64_t data_base = 44;
+    if (version == LLAMA_STATE_SEQ_VERSION_DIFF3) {
+        uint32_t n_chunk = 0;
+        file.seek(44, SEEK_SET);
+        file.read_raw(&n_chunk, 4);
+        if (20 * (uint64_t) n_chunk + 48 > file_size) {
+            LLAMA_LOG_ERROR("%s: invalid chunk table count in differential seq state file: %u\n", __func__, n_chunk);
+            return 0;
+        }
+        data_base = 48 + 20 * (uint64_t) n_chunk;
+    }
+
+    file.seek((size_t) data_base, SEEK_SET);
     file.read_raw(tokens_out, sizeof(llama_token) * n);
     *n_token_count_out = n;
 
@@ -4825,7 +4850,7 @@ size_t llama_context::state_seq_load_file_diff(
     }
 
     // verify the whole layout: expected kv section size must match the file
-    uint64_t expect = 44 + 4*C + (uint64_t) C * meta_size_f + 16;
+    uint64_t expect = data_base + 4*C + (uint64_t) C * meta_size_f + 16;
     for (const auto & l : lay_rt.layers) {
         expect += 12 + (uint64_t) C * l.k_row;
         if (l.has_v) {
@@ -4834,14 +4859,17 @@ size_t llama_context::state_seq_load_file_diff(
     }
 
     // the recurrent section (hybrid memory): present in the file whenever the
-    // runtime memory has a storable recurrent part; the file version selects
-    // the layout (v6 = the rs_replay pending rows, v5 = rolling tail only)
+    // runtime memory has a storable recurrent part. For v7 the layout is
+    // implied by the runtime model (no second version); for the older v5/v6
+    // the file version selects it (v6 carries the rs_replay pending rows)
     auto * recrm = memory->diff_recurrent();
     const llama_memory_recurrent::save_layout_recr * recr_lay_rt = nullptr;
     llama_memory_recurrent::save_layout_recr recr_lay_rt_st;
     if (recrm) {
         if (recrm->recr_save_layout(C, recr_lay_rt_st)) {
-            const bool c_rows_f = (version == LLAMA_STATE_SEQ_VERSION_DIFF2);
+            const bool c_rows_f = (version == LLAMA_STATE_SEQ_VERSION_DIFF3)
+                ? recr_lay_rt_st.c_rows
+                : (version == LLAMA_STATE_SEQ_VERSION_DIFF2);
             if (recr_lay_rt_st.c_rows != c_rows_f) {
                 LLAMA_LOG_ERROR("%s: file version %u does not match the runtime recurrent layout (c_rows = %d)\n",
                         __func__, version, (int) recr_lay_rt_st.c_rows);
@@ -4864,18 +4892,24 @@ size_t llama_context::state_seq_load_file_diff(
 
     // running hash over the canonical valid stream:
     // [tokens][n_stream][cell_count][compact meta][data ...]
-    uint64_t hash = 0xcbf29ce484222325ULL;
-    hash = seq_diff_fnv1a(hash, tokens_out, sizeof(llama_token) * n);
+    // the version selects the algorithm: FNV-1a (v5/v6) or XXH3 (v7)
+    seq_diff_hash_state hstate;
+    const seq_diff_hash_state::algo_t algo =
+        (version == LLAMA_STATE_SEQ_VERSION_DIFF || version == LLAMA_STATE_SEQ_VERSION_DIFF2)
+        ? seq_diff_hash_state::algo_t::FNV1A
+        : seq_diff_hash_state::algo_t::XXH3;
+    hstate.init(algo);
+    hstate.update(tokens_out, sizeof(llama_token) * n);
     {
         const uint32_t hdr[2] = { n_stream_f, cell_count };
-        hash = seq_diff_fnv1a(hash, hdr, sizeof(hdr));
+        hstate.update(hdr, sizeof(hdr));
     }
 
     // the overlap rule: restore the cells that fit the runtime capacity
     const uint32_t read_count = std::min<uint32_t>(cell_count, C_rt);
 
     const uint32_t valid = cell_count == 0 ? 0 :
-        kvc->state_load_v5(file, seq_id, C, read_count, cell_count, &hash);
+        kvc->state_load_v5(file, seq_id, C, data_base, read_count, cell_count, &hstate);
     const int64_t t_load_read = ggml_time_us();
     if (cell_count > 0 && valid == 0) {
         LLAMA_LOG_ERROR("%s: no valid cells in differential seq state file\n", __func__);
@@ -4887,7 +4921,7 @@ size_t llama_context::state_seq_load_file_diff(
         const uint64_t recr_base = expect - recr_lay_rt->size();
         bool recr_ok = true;
         try {
-            recrm->state_load_v5(file, seq_id, &hash, recr_base);
+            recrm->state_load_v5(file, seq_id, &hstate, recr_base);
         } catch (const std::exception & e) {
             LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
             recr_ok = false;
@@ -4904,6 +4938,7 @@ size_t llama_context::state_seq_load_file_diff(
     // the hash covers the whole canonical stream; it can only be checked
     // when every saved cell was restored (an overlap-only load is partial)
     if (read_count == cell_count) {
+        const uint64_t hash = hstate.final();
         if (hash != used_hash) {
             // the file is a partially written (crashed) save: discard the
             // restored cells and treat it as a cache miss
@@ -5047,8 +5082,14 @@ bool llama_context::state_seq_save_file_diff(
     }
 
     // expected KV section size; doubling as the layout identity for diff
-    // eligibility (any model change moves the layout -> full rewrite)
-    uint64_t file_size = 44 + 4*C + (uint64_t) C * lay.meta_size + 16;
+    // eligibility (any model change moves the layout -> full rewrite). The
+    // v7 chunk table (20 B per chunk, sized by the layout) sits in the
+    // header, so it is part of the section size
+    const size_t n_chunks = llama_seq_diff_n_chunks(
+            n, n_valid, lay.meta_size, lay.ranges, lay.layers, lay.v_trans, recr_lay,
+            LLAMA_SEQ_SAVE_DIFF_CHUNK_SIZE);
+    const uint64_t data_base = 48 + 20 * (uint64_t) n_chunks;
+    uint64_t file_size = data_base + 4*C + (uint64_t) C * lay.meta_size + 16;
     for (const auto & l : lay.layers) {
         file_size += 12 + (uint64_t) C * l.k_row;
         if (l.has_v) {
@@ -5059,10 +5100,11 @@ bool llama_context::state_seq_save_file_diff(
         file_size += recr_lay->size();
     }
 
-    // the file version: v6 carries the rs_replay pending rows in the
-    // recurrent section
-    const uint32_t file_version = (recr_lay && recr_lay->c_rows)
-        ? LLAMA_STATE_SEQ_VERSION_DIFF2 : LLAMA_STATE_SEQ_VERSION_DIFF;
+    // the file version: the XXH3 + per-chunk table format (v7); the recurrent
+    // section carries the rs_replay pending rows when (and only when) the
+    // model has recurrent memory, so the layout is implied by the model
+    // (no second version)
+    const uint32_t file_version = LLAMA_STATE_SEQ_VERSION_DIFF3;
     const int64_t t_save_layout = ggml_time_us();
 
     // probe the existing file for a diff-eligible header
@@ -5071,13 +5113,18 @@ bool llama_context::state_seq_save_file_diff(
     uint64_t old_hash = 0;
     uint32_t old_C = 0;
     uint32_t old_n = 0;
+    std::vector<std::array<uint64_t, 3>> old_table;
     {
         FILE * fp = fopen(filepath, "rb");
         if (fp) {
             uint32_t magic = 0;
             uint32_t version = 0;
+            // any differential version with the same C and section size is
+            // diff-eligible; only a v7 file carries the chunk table that lets
+            // a re-save skip the old-file reads
             if (fread(&magic, 4, 1, fp) == 1 && fread(&version, 4, 1, fp) == 1 &&
-                magic == LLAMA_STATE_SEQ_MAGIC && version == file_version) {
+                magic == LLAMA_STATE_SEQ_MAGIC &&
+                version >= LLAMA_STATE_SEQ_VERSION_DIFF && version <= LLAMA_STATE_SEQ_VERSION_DIFF3) {
                 uint64_t fs = 0;
                 uint64_t h = 0;
                 uint32_t c = 0;
@@ -5089,6 +5136,26 @@ bool llama_context::state_seq_save_file_diff(
                     old_C = c;
                     old_n = nu;
                     can_diff = (c == C) && (fs == file_size);
+                    if (can_diff && version == LLAMA_STATE_SEQ_VERSION_DIFF3) {
+                        uint32_t t = 0;
+                        // bound the table: it must fit in the file and hold at
+                        // most one entry per data chunk plus one per region
+                        const uint64_t max_t = file_size / LLAMA_SEQ_SAVE_DIFF_CHUNK_SIZE + 65536;
+                        if (fseek(fp, 44, SEEK_SET) == 0 && fread(&t, 4, 1, fp) == 1 &&
+                            t <= max_t && 20 * (uint64_t) t + 48 <= file_size) {
+                            old_table.resize(t);
+                            std::vector<uint8_t> tb((size_t) t * 20);
+                            if (fread(tb.data(), 1, tb.size(), fp) == tb.size()) {
+                                for (uint32_t i = 0; i < t; ++i) {
+                                    memcpy(old_table[i].data(),     tb.data() + i * 20, 8);
+                                    memcpy(old_table[i].data() + 8, tb.data() + i * 20 + 8, 8);
+                                    memcpy(old_table[i].data() + 16, tb.data() + i * 20 + 16, 4);
+                                }
+                            } else {
+                                old_table.clear();
+                            }
+                        }
+                    }
                 }
             }
             fclose(fp);
@@ -5127,9 +5194,7 @@ bool llama_context::state_seq_save_file_diff(
     iolay.layers = lay.layers;
     iolay.v_trans = lay.v_trans;
     iolay.recr = recr_lay;
-    iolay.has_old = can_diff;
-    iolay.old_n = old_n;
-    iolay.old_hash = old_hash;
+    iolay.old_table = std::move(old_table);
 
     llama_io_write_diff io(*file, of.get(), iolay, LLAMA_SEQ_SAVE_DIFF_CHUNK_SIZE);
     io.write(tokens, sizeof(llama_token) * n);
@@ -5137,9 +5202,11 @@ bool llama_context::state_seq_save_file_diff(
     const int64_t t_save_write = ggml_time_us();
     const uint64_t used_hash = io.finalize();
     const size_t n_written = io.n_bytes_written;
+    const auto & chunk_table = io.chunk_table();
 
-    // no-op fast path: the file is already consistent (same n, same hash,
-    // nothing changed) -> don't even rewrite the header
+    // no-op fast path: every chunk matched the old file and the (n, hash)
+    // pair matches the old header -> the file is already byte-consistent,
+    // don't even rewrite the header
     const bool is_noop = can_diff && n_written == 0 && old_n == n && old_hash == used_hash;
 
     if (!is_noop) {
@@ -5155,6 +5222,15 @@ bool llama_context::state_seq_save_file_diff(
         if (!can_diff) {
             file->seek(40, SEEK_SET);
             file->write_raw(&lay.meta_size, 4);
+        }
+        // the chunk table, before used_hash: a torn write leaves a stale
+        // table at worst, which only costs extra reads on the next save
+        file->seek(44, SEEK_SET);
+        file->write_u32((uint32_t) chunk_table.size());
+        for (const auto & e : chunk_table) {
+            file->write_raw(e.data(), 16);
+            const uint32_t len = (uint32_t) e[2];
+            file->write_raw(&len, 4);
         }
         // written last: the file is only consistent once this lands
         file->seek(16, SEEK_SET);

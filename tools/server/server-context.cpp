@@ -18,6 +18,7 @@
 #include "fit.h"
 #include "llama.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
+#include "../../src/llama-io.h"  // seq_diff_hash_state: fast integrity hash for the checkpoint section
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -2865,25 +2866,18 @@ private:
     // checkpoints are appended to the slot save file, after the llama state payload
     // they cannot be recreated from the final state alone (a recurrent state cannot be rewound)
     static constexpr uint32_t SLOT_CKPT_MAGIC   = 0x504b4353; // "SCKP"
-    static constexpr uint32_t SLOT_CKPT_VERSION = 2;
+    // v2: fixed layout, FNV-1a section hash. v3: fixed layout, XXH3 hash
+    // (SIMD/parallel SOTA); the load accepts both, so older v2 files keep
+    // loading after the bump
+    static constexpr uint32_t SLOT_CKPT_VERSION = 3;
 
-    // v2 checkpoint section: fixed layout, written differentially against the previous
-    // file so that an unchanged checkpoint is not rewritten.
+    // v2/v3 checkpoint section: fixed layout, written differentially against the
+    // previous file so that an unchanged checkpoint is not rewritten.
     //   header (SLOT_CKPT_HDR_SIZE): magic u32, version u32, n_max u32,
     //     record_size u64 (slot stride), count u32, section_hash u64
     //   index table: n_max * u32, entry i (i < count) = slot of the i-th live checkpoint
     //   slot region: n_max slots of record_size bytes each
     static constexpr size_t SLOT_CKPT_HDR_SIZE  = 32;
-    static constexpr uint64_t SLOT_CKPT_HASH_INIT = 0xcbf29ce484222325ULL; // FNV-1a 64 basis
-
-    static uint64_t slot_ckpt_fnv1a(uint64_t h, const void * data, size_t n) {
-        const auto * p = static_cast<const uint8_t *>(data);
-        for (size_t i = 0; i < n; ++i) {
-            h ^= p[i];
-            h *= 0x100000001b3ULL;
-        }
-        return h;
-    }
 
     // serialize one checkpoint into a zero-padded record of record_size bytes
     static void ckpt_serialize_record(const common_prompt_checkpoint & ckpt, size_t record_size, std::vector<uint8_t> & out) {
@@ -3057,7 +3051,7 @@ private:
                             && file->read_full(&record_size_old,  sizeof(record_size_old))
                             && file->read_full(&count_old,        sizeof(count_old))
                             && file->read_full(&section_hash_old, sizeof(section_hash_old))
-                            && magic == SLOT_CKPT_MAGIC && version == SLOT_CKPT_VERSION
+                            && magic == SLOT_CKPT_MAGIC && (version == 2 || version == 3)
                             && count_old <= n_max_old && record_size_old > 0) {
                         const size_t idx_off_old  = kv_base + SLOT_CKPT_HDR_SIZE;
                         const size_t slot_off_old = idx_off_old + (size_t) n_max_old * sizeof(uint32_t);
@@ -3106,16 +3100,19 @@ private:
             }
 
             // write the live records (diffed); hash each index entry + record
-            uint64_t hash = SLOT_CKPT_HASH_INIT;
+            // with XXH3 (v3)
+            seq_diff_hash_state hstate;
+            hstate.init(seq_diff_hash_state::algo_t::XXH3);
             std::vector<uint8_t> rec;
             for (size_t i = 0; i < count; ++i) {
                 const common_prompt_checkpoint * ckpt = cks[i];
                 ckpt_serialize_record(*ckpt, record_size, rec);
                 const uint32_t s = (uint32_t) slots[i];
-                hash = slot_ckpt_fnv1a(hash, &s, sizeof(s));
-                hash = slot_ckpt_fnv1a(hash, rec.data(), rec.size());
+                hstate.update(&s, sizeof(s));
+                hstate.update(rec.data(), rec.size());
                 n_written += slot_section_diff_write(*file, rec.data(), rec.size(), slot_off + (size_t) s * record_size, file_size);
             }
+            const uint64_t hash = hstate.final();
 
             // index table (FIFO order), then the header last, so a torn write leaves
             // the previous consistent section in place
@@ -3172,9 +3169,10 @@ private:
         std::list<std::shared_ptr<common_prompt_checkpoint>> checkpoints;
         size_t n_consumed = 0;
 
-        if (version == SLOT_CKPT_VERSION) {
-            // v2: fixed layout; the section size is fixed by the header, so the draft
-            // appendix that follows it starts at a stable offset
+        if (version == 2 || version == 3) {
+            // v2/v3: fixed layout; the section size is fixed by the header, so the
+            // draft appendix that follows it starts at a stable offset. v2 uses
+            // FNV-1a, v3 XXH3 for the section hash
             uint32_t n_max = 0;
             uint64_t record_size = 0;
             uint32_t count = 0;
@@ -3201,7 +3199,11 @@ private:
             }
             std::vector<uint8_t> rec(record_size);
             std::vector<bool> used((size_t) n_max, false);
-            uint64_t hash = SLOT_CKPT_HASH_INIT;
+            seq_diff_hash_state hstate;
+            const seq_diff_hash_state::algo_t algo =
+                (version == 2) ? seq_diff_hash_state::algo_t::FNV1A
+                               : seq_diff_hash_state::algo_t::XXH3;
+            hstate.init(algo);
             for (uint32_t i = 0; i < count; ++i) {
                 const uint32_t s = idx[i];
                 if (s >= n_max || used[s]) {
@@ -3209,7 +3211,7 @@ private:
                     return 0;
                 }
                 used[s] = true;
-                hash = slot_ckpt_fnv1a(hash, &s, sizeof(s));
+                hstate.update(&s, sizeof(s));
                 const size_t rec_off = slot_off + (size_t) s * record_size;
                 if (rec_off + record_size > file_size ||
                     !ifs.seekg((std::streamoff) rec_off) ||
@@ -3217,7 +3219,7 @@ private:
                     SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
                     return 0;
                 }
-                hash = slot_ckpt_fnv1a(hash, rec.data(), record_size);
+                hstate.update(rec.data(), record_size);
                 auto ckpt = std::make_shared<common_prompt_checkpoint>();
                 auto & cur = *ckpt;
                 cur.id_task = -1; // not created by a task - marks a checkpoint restored from a slot file
@@ -3228,7 +3230,7 @@ private:
                 }
                 checkpoints.push_back(std::move(ckpt));
             }
-            if (hash != section_hash) {
+            if (hstate.final() != section_hash) {
                 SLT_WRN(slot, "context checkpoint appendix in '%s' failed its integrity check - ignored\n", filepath.c_str());
                 return 0;
             }

@@ -58,6 +58,16 @@
 // counter, so rs_replay (MTP) recurrent memories are storable as well.
 #define LLAMA_STATE_SEQ_VERSION_DIFF2 6
 
+// differential slot save v3: like 5/6, but the integrity hash is XXH3 (the
+// SIMD/parallel hash, ~25+ GB/s) in place of FNV-1a, and the header carries a
+// table of the per-chunk hashes right after the fixed header. A re-save hashes
+// each new chunk and reuses a matching entry instead of reading the old chunk,
+// so unchanged chunks cost no old-file I/O and a fully unchanged section is a
+// zero-write no-op save. The recurrent section carries the rs_replay pending
+// rows when (and only when) the model has recurrent memory, so the layout is
+// implied by the model rather than a second version.
+#define LLAMA_STATE_SEQ_VERSION_DIFF3 7
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -925,18 +935,19 @@ extern "C" {
                const llama_token * tokens,
                           size_t   n_token_count);
 
-    // Differential slot save (seq state v5). The file is preallocated (sparse)
-    // to the KV capacity and re-saves rewrite only the changed 16 MiB chunks
-    // in place. Returns true on success (see llama_seq_save_stats for how many
-    // bytes were actually written), false when the memory does not support the
-    // format and the caller should fall back to llama_state_seq_save_file.
+    // Differential slot save (seq state v5/v6/v7). The file is preallocated
+    // (sparse) to the KV capacity and re-saves rewrite only the changed 16 MiB
+    // chunks in place. Returns true on success (see llama_seq_save_stats for
+    // how many bytes were actually written), false when the memory does not
+    // support the format and the caller should fall back to
+    // llama_state_seq_save_file.
     typedef struct llama_seq_save_stats {
         size_t   n_bytes_total;   // KV section size (capacity layout)
         size_t   n_bytes_written; // bytes actually written to disk (0 on no-op)
         uint32_t n_capacity;      // KV capacity the file is sized to
         uint32_t n_used;          // valid token count
-        uint64_t used_hash;       // FNV-1a64 over the valid stream
-        int      is_diff;         // 1 = diffed against an existing v5 file
+        uint64_t used_hash;       // stream integrity hash (XXH3 in v7)
+        int      is_diff;         // 1 = diffed against an existing differential file
     } llama_seq_save_stats;
 
     LLAMA_API bool llama_state_seq_save_file_diff(
