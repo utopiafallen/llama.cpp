@@ -2546,11 +2546,14 @@ struct llama_io_read_v5view : public llama_io_read_i {
 
     static constexpr size_t CHUNK = 16 * 1024 * 1024;
 
-    // prefetch pipeline: the worker thread reads file chunks into ring
-    // slots; tensor sets are deferred (pending) and applied by flush_pending
-    // (the next field read, the explicit flush or the destructor), so the
-    // worker's read of the next tensor overlaps the main thread's set of
-    // the current one
+    // prefetch pipeline: the worker reads file chunks into caller buffers
+    // up to N_SLOTS-1 chunks ahead; before claiming a new chunk the oldest
+    // pending one is applied (hash + tensor_set), so the worker's read of
+    // the next data always overlaps the main thread's set of the current.
+    // The only field read is the section descriptor, which precedes every
+    // data read (v8 hoisted the per-layer headers into it), so the hash
+    // stays in stream order without deferral and the data phase is a pure
+    // chunk stream with no mid-stream reads
     llama_io_read_prefetch pipe;
     struct pending_t {
         uint64_t      seq;
@@ -2572,8 +2575,7 @@ struct llama_io_read_v5view : public llama_io_read_i {
             seq_diff_hash_state * hash_)
         : f(f_), C(C_), meta_size(meta_size_), data_base(data_base_), v_trans(v_trans_),
           layers(layers_), ranges(ranges_), hash(hash_), pipe(f_) {
-        field_off = desc_base();
-        field_rem = 16;
+        field_rem = desc_size();
     }
 
     ~llama_io_read_v5view() {
@@ -2591,18 +2593,36 @@ struct llama_io_read_v5view : public llama_io_read_i {
     }
 
     uint64_t desc_base() const { return data_base + 4*C + (uint64_t) C * meta_size; }
-    uint64_t k_base()    const { return desc_base() + 16; }
+    bool has_v_any() const {
+        for (const auto & l : layers) {
+            if (l.has_v) {
+                return true;
+            }
+        }
+        return false;
+    }
+    // v8: the descriptor carries the (constant) type/row headers once:
+    // [v_trans][n_layer][n_rot_k][n_rot_v][k_type][k_row]
+    // + (has_v ? [v_type][v_row] : [v_type][v_el][n_embd_v_gqa x n_layer])
+    uint64_t desc_size() const {
+        uint64_t res = 16 + 12;
+        if (has_v_any()) {
+            res += v_trans ? 8 + 4 * (uint64_t) layers.size() : 12;
+        }
+        return res;
+    }
+    uint64_t k_base()    const { return desc_base() + desc_size(); }
     uint64_t v_base() const {
         uint64_t off = k_base();
         for (const auto & l : layers) {
-            off += 12 + (uint64_t) C * l.k_row;
+            off += (uint64_t) C * l.k_row;
         }
         return off;
     }
     uint64_t k_layer_off(uint32_t idx) const {
         uint64_t off = k_base();
         for (uint32_t l = 0; l < idx; ++l) {
-            off += 12 + (uint64_t) C * layers[l].k_row;
+            off += (uint64_t) C * layers[l].k_row;
         }
         return off;
     }
@@ -2610,7 +2630,7 @@ struct llama_io_read_v5view : public llama_io_read_i {
         uint64_t off = v_base();
         for (uint32_t l = 0; l < idx; ++l) {
             if (layers[l].has_v) {
-                off += 12 + (uint64_t) C * layers[l].v_row;
+                off += (uint64_t) C * layers[l].v_row;
             }
         }
         return off;
@@ -2625,15 +2645,63 @@ struct llama_io_read_v5view : public llama_io_read_i {
     }
     uint64_t data_file_pos(uint32_t cell) const {
         if (ph == ph_t::K) {
-            return k_layer_off(L) + 12 + (uint64_t) cell * layers[L].k_row;
+            return k_layer_off(L) + (uint64_t) cell * layers[L].k_row;
         }
         if (ph == ph_t::V) {
             if (v_trans) {
-                return v_layer_off(vL) + 12 + ((uint64_t) cell + (uint64_t) v_j * C) * layers[vL].v_el;
+                return v_layer_off(vL) + ((uint64_t) cell + (uint64_t) v_j * C) * layers[vL].v_el;
             }
-            return v_layer_off(vL) + 12 + (uint64_t) cell * layers[vL].v_row;
+            return v_layer_off(vL) + (uint64_t) cell * layers[vL].v_row;
         }
         throw std::runtime_error("seq load v5: data read in unexpected state");
+    }
+    // v8: the data phase is headerless, so a layer (or element row) boundary
+    // is where the cursor of the previous layer is fully consumed
+    bool cursor_done() const {
+        if (ph == ph_t::K) {
+            return range_idx == ranges.size();
+        }
+        if (ph == ph_t::V) {
+            return v_trans
+                ? (range_idx == ranges.size() && v_j == layers[vL].n_embd_v_gqa)
+                : (range_idx == ranges.size());
+        }
+        return true;
+    }
+    // the cursor of the previous layer is fully consumed; move to the next
+    // layer (or section)
+    void advance_layer() {
+        switch (ph) {
+        case ph_t::K: {
+            ++L;
+            if (L < (uint32_t) layers.size()) {
+                reset_cursor();
+                return;
+            }
+            vL = next_v_idx(0);
+            if (vL < (uint32_t) layers.size()) {
+                ph = ph_t::V;
+                reset_cursor();
+                return;
+            }
+            ph = ph_t::END;
+            return;
+        }
+        case ph_t::V: {
+            if (!cursor_done()) {
+                throw std::runtime_error("seq load v5: incomplete V data phase");
+            }
+            vL = next_v_idx(vL + 1);
+            if (vL < (uint32_t) layers.size()) {
+                reset_cursor();
+                return;
+            }
+            ph = ph_t::END;
+            return;
+        }
+        default:
+            throw std::runtime_error("seq load v5: unexpected layer advance");
+        }
     }
     void reset_cursor() {
         range_idx = 0;
@@ -2642,102 +2710,49 @@ struct llama_io_read_v5view : public llama_io_read_i {
     }
 
     void read(void * dst, size_t size) override {
+        // the only field reads are the section descriptor, which precedes
+        // every data read, so the hash update stays in stream order (the
+        // worker has no in-flight read yet and read_sync does not wait)
         GGML_ASSERT(size > 0);
-        flush_pending();
-        size_t got = 0;
-        while (got < size) {
-            if (field_rem == 0) {
-                next_field();
-            }
-            if (ph == ph_t::END) {
-                throw std::runtime_error("seq load v5: unexpected trailing read");
-            }
-            const size_t take = std::min<size_t>(size - got, (size_t) field_rem);
-            GGML_ASSERT(take > 0);
-            GGML_ASSERT(field_off + take <= f.size());
-            pipe.read((uint8_t *) dst + got, field_off, take);
+        GGML_ASSERT(ph == ph_t::DESC && field_rem >= size &&
+            "seq load v5: field reads only allowed for the section descriptor");
+        const uint64_t off = desc_base() + field_off;
+        GGML_ASSERT(off + size <= f.size());
+        pipe.read_sync(off, size, [&](const uint8_t * buf, size_t n) {
+            memcpy(dst, buf, n);
             if (hash) {
-                hash->update((const uint8_t *) dst + got, take);
+                hash->update(buf, n);
             }
-            field_off += take;
-            field_rem -= take;
-            got += take;
-        }
-        GGML_ASSERT(got == size);
-    }
-
-    // apply the deferred tensor reads in stream order (hash update +
-    // tensor_set); the caller's hash stays single-threaded and in order
-    void flush_pending() {
-        while (!pending.empty()) {
-            pending_t & p = pending.front();
-            GGML_ASSERT(p.tensor != nullptr);
-            GGML_ASSERT(p.offset + p.size <= (size_t) ggml_nelements(p.tensor) * ggml_type_size(p.tensor->type));
-            pipe.consume(p.seq, [&]() {
-                if (hash) {
-                    hash->update(p.buf.data(), p.buf.size());
-                }
-                ggml_backend_tensor_set(p.tensor, p.buf.data(), p.offset, p.buf.size());
-            });
-            pending.pop_front();
-        }
-    }
-
-    // a field was just fully consumed; position the next one (verifying that
-    // the data phase in between was fully consumed)
-    void next_field() {
-        switch (ph) {
-        case ph_t::DESC: {
+        });
+        field_off += size;
+        field_rem -= size;
+        if (field_rem == 0) {
             ph = ph_t::K;
             L = 0;
             reset_cursor();
-            field_off = k_layer_off(0);
-            field_rem = 12;
-            break;
         }
-        case ph_t::K: {
-            if (range_idx != ranges.size()) {
-                throw std::runtime_error("seq load v5: incomplete K data phase");
+    }
+
+    // wait for the oldest pending chunk and apply it (hash update +
+    // tensor_set)
+    void apply_oldest() {
+        pending_t & p = pending.front();
+        GGML_ASSERT(p.tensor != nullptr);
+        GGML_ASSERT(p.offset + p.size <= (size_t) ggml_nelements(p.tensor) * ggml_type_size(p.tensor->type));
+        pipe.consume(p.seq, [&]() {
+            if (hash) {
+                hash->update(p.buf.data(), p.buf.size());
             }
-            ++L;
-            if (L < (uint32_t) layers.size()) {
-                reset_cursor();
-                field_off = k_layer_off(L);
-                field_rem = 12;
-                break;
-            }
-            vL = next_v_idx(0);
-            if (vL < (uint32_t) layers.size()) {
-                ph = ph_t::V;
-                reset_cursor();
-                field_off = v_layer_off(vL);
-                field_rem = 12;
-            } else {
-                ph = ph_t::END;
-                field_rem = 0;
-            }
-            break;
-        }
-        case ph_t::V: {
-            const bool vdone = v_trans
-                ? (range_idx == ranges.size() && v_j == layers[vL].n_embd_v_gqa)
-                : (range_idx == ranges.size());
-            if (!vdone) {
-                throw std::runtime_error("seq load v5: incomplete V data phase");
-            }
-            vL = next_v_idx(vL + 1);
-            if (vL < (uint32_t) layers.size()) {
-                reset_cursor();
-                field_off = v_layer_off(vL);
-                field_rem = 12;
-            } else {
-                ph = ph_t::END;
-                field_rem = 0;
-            }
-            break;
-        }
-        default:
-            throw std::runtime_error("seq load v5: unexpected field read");
+            ggml_backend_tensor_set(p.tensor, p.buf.data(), p.offset, p.buf.size());
+        });
+        pending.pop_front();
+    }
+
+    // apply all deferred tensor reads in stream order; the caller's hash
+    // stays single-threaded and in canonical file order
+    void flush_pending() {
+        while (!pending.empty()) {
+            apply_oldest();
         }
     }
 
@@ -2745,11 +2760,18 @@ struct llama_io_read_v5view : public llama_io_read_i {
         GGML_ASSERT(ph == ph_t::K || ph == ph_t::V);
         GGML_ASSERT(tensor != nullptr);
         GGML_ASSERT(offset + size <= (size_t) ggml_nelements(tensor) * ggml_type_size(tensor->type));
-        if (ph != ph_t::K && ph != ph_t::V) {
-            throw std::runtime_error("seq load v5: unexpected tensor read");
-        }
         if (size == 0) {
             return;
+        }
+        // v8: no per-layer field reads; when the cursor of the previous
+        // layer (or element row) is fully consumed, this call starts the
+        // next layer
+        if (cursor_done()) {
+            advance_layer();
+            GGML_ASSERT(ph == ph_t::END || !cursor_done());
+        }
+        if (ph != ph_t::K && ph != ph_t::V) {
+            throw std::runtime_error("seq load v5: unexpected tensor read");
         }
         // walk the source ranges and enqueue the row-aligned file chunks
         // (capped at CHUNK) for the worker; the hash update and tensor_set
@@ -2778,8 +2800,12 @@ struct llama_io_read_v5view : public llama_io_read_i {
             const uint64_t pos = data_file_pos(cell);
             GGML_ASSERT(pos + take <= f.size());
             if (pipe.enabled()) {
-                if (pending.size() >= llama_io_read_prefetch::N_SLOTS) {
-                    flush_pending();
+                // keep the worker N_SLOTS-1 chunks ahead: apply the oldest
+                // pending chunk before claiming the next (the first
+                // N_SLOTS-1 claims of a load go out back to back, giving
+                // the worker a full runway before the main thread applies)
+                while (pending.size() >= llama_io_read_prefetch::N_SLOTS - 1) {
+                    apply_oldest();
                 }
                 pending_t p;
                 p.tensor = tensor;
@@ -3091,22 +3117,74 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     io.write(&n_rot_k, sizeof(n_rot_k));
     io.write(&n_rot_v, sizeof(n_rot_v));
 
+    // v8: the type/row headers are constant across layers, so they are stored
+    // once here (v7 stored them per layer); the data that follows is a
+    // headerless row stream
+    int32_t k_type_i = 0;
+    uint64_t k_size_row = 0;
+
+    for (const auto & layer : layers) {
+        const uint32_t il = layer.il;
+        auto * k = layer.k_stream[cr.strm];
+        if (k_type_i == 0) {
+            k_type_i = (int32_t) k->type;
+            k_size_row = ggml_row_size(k->type, hparams.n_embd_k_gqa(il));
+        } else {
+            GGML_ASSERT((int32_t) k->type == k_type_i &&
+                ggml_row_size(k->type, hparams.n_embd_k_gqa(il)) == k_size_row &&
+                "v8 slot save requires a uniform K type/row across layers");
+        }
+    }
+    io.write(&k_type_i, sizeof(k_type_i));
+    io.write(&k_size_row, sizeof(k_size_row));
+
+    int32_t v_type_i = 0;
+    uint64_t v_size_row = 0;
+    uint32_t v_size_el = 0;
+    bool has_v = false;
+
+    for (const auto & layer : layers) {
+        const uint32_t il = layer.il;
+        auto * v = layer.v_stream[cr.strm];
+        if (!v) {
+            continue;
+        }
+        if (!has_v) {
+            has_v = true;
+            v_type_i = (int32_t) v->type;
+            v_size_el = ggml_type_size(v->type);
+        }
+        GGML_ASSERT((int32_t) v->type == v_type_i &&
+            "v8 slot save requires a uniform V type across layers");
+        if (!v_trans) {
+            const uint64_t row = ggml_row_size(v->type, hparams.n_embd_v_gqa(il));
+            if (v_size_row == 0) {
+                v_size_row = row;
+            } else {
+                GGML_ASSERT(row == v_size_row &&
+                    "v8 slot save requires a uniform V row across layers");
+            }
+        }
+    }
+    if (has_v) {
+        io.write(&v_type_i, sizeof(v_type_i));
+        if (!v_trans) {
+            io.write(&v_size_row, sizeof(v_size_row));
+        } else {
+            // per-layer GQA embedding sizes (the data layout depends on them)
+            io.write(&v_size_el, sizeof(v_size_el));
+            for (const auto & layer : layers) {
+                const uint32_t il = layer.il;
+                const uint32_t nv = layer.v_stream[cr.strm] ? hparams.n_embd_v_gqa(il) : 0;
+                io.write(&nv, sizeof(nv));
+            }
+        }
+    }
+
     // Iterate and write all the keys first, each row is a cell
     // Get whole range at a time
     for (const auto & layer : layers) {
-        const uint32_t il = layer.il;
-
-        const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
-
         auto * k = layer.k_stream[cr.strm];
-
-        // Write key type
-        const int32_t k_type_i = (int32_t) k->type;
-        io.write(&k_type_i, sizeof(k_type_i));
-
-        // Write row size of key
-        const uint64_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
-        io.write(&k_size_row, sizeof(k_size_row));
 
         // Read each range of cells of k_size length and write out
         for (const auto & range : cr.data) {
@@ -3118,22 +3196,10 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
 
     if (!v_trans) {
         for (const auto & layer : layers) {
-            const uint32_t il = layer.il;
-
-            const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
-
             auto * v = layer.v_stream[cr.strm];
             if (!v) {
                 continue;
             }
-
-            // Write value type
-            const int32_t v_type_i = (int32_t) v->type;
-            io.write(&v_type_i, sizeof(v_type_i));
-
-            // Write row size of value
-            const uint64_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
-            io.write(&v_size_row, sizeof(v_size_row));
 
             // Read each range of cells of v_size length and write out
             for (const auto & range : cr.data) {
@@ -3155,17 +3221,6 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
             if (!v) {
                 continue;
             }
-
-            // Write value type
-            const int32_t v_type_i = (int32_t) v->type;
-            io.write(&v_type_i, sizeof(v_type_i));
-
-            // Write element size
-            const uint32_t v_size_el = ggml_type_size(v->type);
-            io.write(&v_size_el, sizeof(v_size_el));
-
-            // Write GQA embedding size
-            io.write(&n_embd_v_gqa, sizeof(n_embd_v_gqa));
 
             // For each row, we get the element values of each cell
             for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
@@ -3415,6 +3470,54 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         return false;
     }
 
+    // v8: the type/row headers are stored once (v7 stored them per layer);
+    // validate them against the live tensors here, the data that follows is
+    // a headerless row stream
+    int32_t k_type_i_ref;
+    uint64_t k_size_row_ref;
+    io.read(&k_type_i_ref, sizeof(k_type_i_ref));
+    io.read(&k_size_row_ref, sizeof(k_size_row_ref));
+
+    for (const auto & layer : layers) {
+        const uint32_t il = layer.il;
+        auto * k = layer.k_stream[strm];
+        const int32_t k_type_i = (int32_t) k->type;
+        if (k_type_i != k_type_i_ref) {
+            LLAMA_LOG_ERROR("%s: mismatched key type (%d != %d, layer %d)\n", __func__, k_type_i, k_type_i_ref, il);
+            return false;
+        }
+        const size_t k_size_row = ggml_row_size(k->type, hparams.n_embd_k_gqa(il));
+        if (k_size_row != k_size_row_ref) {
+            LLAMA_LOG_ERROR("%s: mismatched key row size (%zu != %zu, layer %d)\n", __func__, k_size_row, (size_t) k_size_row_ref, il);
+            return false;
+        }
+    }
+
+    int32_t v_type_i_ref = 0;
+    uint64_t v_size_row_ref = 0;
+    uint32_t v_size_el_ref = 0;
+    std::vector<uint32_t> v_gqa_ref;
+    bool has_v = false;
+
+    for (const auto & layer : layers) {
+        if (layer.v_stream[strm]) {
+            has_v = true;
+            break;
+        }
+    }
+    if (has_v) {
+        io.read(&v_type_i_ref, sizeof(v_type_i_ref));
+        if (!this->v_trans) {
+            io.read(&v_size_row_ref, sizeof(v_size_row_ref));
+        } else {
+            io.read(&v_size_el_ref, sizeof(v_size_el_ref));
+            v_gqa_ref.resize(n_layer);
+            for (auto & nv : v_gqa_ref) {
+                io.read(&nv, sizeof(nv));
+            }
+        }
+    }
+
     // For each layer, read the keys for each cell, one row is one cell, read as one contiguous block
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
@@ -3423,23 +3526,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 
         auto * k = layer.k_stream[strm];
 
-        // Read type of key
-        int32_t k_type_i_ref;
-        io.read(&k_type_i_ref, sizeof(k_type_i_ref));
-        const int32_t k_type_i = (int32_t) k->type;
-        if (k_type_i != k_type_i_ref) {
-            LLAMA_LOG_ERROR("%s: mismatched key type (%d != %d, layer %d)\n", __func__, k_type_i, k_type_i_ref, il);
-            return false;
-        }
-
-        // Read row size of key
-        uint64_t k_size_row_ref;
-        io.read(&k_size_row_ref, sizeof(k_size_row_ref));
         const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
-        if (k_size_row != k_size_row_ref) {
-            LLAMA_LOG_ERROR("%s: mismatched key row size (%zu != %zu, layer %d)\n", __func__, k_size_row, (size_t) k_size_row_ref, il);
-            return false;
-        }
 
         for (const auto & r : runs) {
             io.read_tensor(k, (size_t) r.from * k_size_row, (size_t) (r.to - r.from) * k_size_row);
@@ -3457,18 +3544,11 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
                 continue;
             }
 
-            // Read type of value
-            int32_t v_type_i_ref;
-            io.read(&v_type_i_ref, sizeof(v_type_i_ref));
             const int32_t v_type_i = (int32_t) v->type;
             if (v_type_i != v_type_i_ref) {
                 LLAMA_LOG_ERROR("%s: mismatched value type (%d != %d, layer %d)\n", __func__, v_type_i, v_type_i_ref, il);
                 return false;
             }
-
-            // Read row size of value
-            uint64_t v_size_row_ref;
-            io.read(&v_size_row_ref, sizeof(v_size_row_ref));
             const size_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
             if (v_size_row != v_size_row_ref) {
                 LLAMA_LOG_ERROR("%s: mismatched value row size (%zu != %zu, layer %d)\n", __func__, v_size_row, (size_t) v_size_row_ref, il);
@@ -3481,7 +3561,8 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         }
     } else {
         // For each layer, read the values for each cell (transposed)
-        for (const auto & layer : layers) {
+        for (uint32_t li = 0; li < (uint32_t) layers.size(); ++li) {
+            const auto & layer = layers[li];
             const uint32_t il = layer.il;
 
             const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
@@ -3491,29 +3572,18 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
                 continue;
             }
 
-            // Read type of value
-            int32_t v_type_i_ref;
-            io.read(&v_type_i_ref, sizeof(v_type_i_ref));
             const int32_t v_type_i = (int32_t) v->type;
             if (v_type_i != v_type_i_ref) {
                 LLAMA_LOG_ERROR("%s: mismatched value type (%d != %d, layer %d)\n", __func__, v_type_i, v_type_i_ref, il);
                 return false;
             }
-
-            // Read element size of value
-            uint32_t v_size_el_ref;
-            io.read(&v_size_el_ref, sizeof(v_size_el_ref));
             const size_t v_size_el = ggml_type_size(v->type);
             if (v_size_el != v_size_el_ref) {
                 LLAMA_LOG_ERROR("%s: mismatched value element size (%zu != %zu, layer %d)\n", __func__, v_size_el, (size_t) v_size_el_ref, il);
                 return false;
             }
-
-            // Read GQA embedding size
-            uint32_t n_embd_v_gqa_ref;
-            io.read(&n_embd_v_gqa_ref, sizeof(n_embd_v_gqa_ref));
-            if (n_embd_v_gqa != n_embd_v_gqa_ref) {
-                LLAMA_LOG_ERROR("%s: mismatched GQA embedding size (%u != %u, layer %d)\n", __func__, n_embd_v_gqa, n_embd_v_gqa_ref, il);
+            if (n_embd_v_gqa != v_gqa_ref[li]) {
+                LLAMA_LOG_ERROR("%s: mismatched GQA embedding size (%u != %u, layer %d)\n", __func__, n_embd_v_gqa, v_gqa_ref[li], il);
                 return false;
             }
 
