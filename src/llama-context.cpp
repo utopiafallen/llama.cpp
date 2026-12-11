@@ -3790,6 +3790,8 @@ public:
                 buf_off = reg_off + reg_recv;
             }
             const size_t take = std::min({size, space, (size_t) (reg_total - reg_recv)});
+            GGML_ASSERT(take > 0);
+            GGML_ASSERT(buf_used + take <= chunk_size);
             memcpy(buf + buf_used, p, take);
             buf_used += take;
             reg_recv += take;
@@ -3805,8 +3807,11 @@ public:
         if (size == 0) {
             return;
         }
+        GGML_ASSERT(tensor != nullptr);
+        GGML_ASSERT(offset + size <= (size_t) ggml_nelements(tensor) * ggml_type_size(tensor->type));
         temp_buffer.resize(size);
         ggml_backend_tensor_get(tensor, temp_buffer.data(), offset, size);
+        GGML_ASSERT(temp_buffer.size() == size);
         write(temp_buffer.data(), temp_buffer.size());
     }
 
@@ -3876,16 +3881,22 @@ private:
 
     // diff data[0..size) against the old file at file_off, in chunks
     void diff_write_region(const void * data, size_t size, uint64_t file_off) {
+        if (size == 0) {
+            return;
+        }
+        GGML_ASSERT(data != nullptr);
         const uint8_t * d = (const uint8_t *) data;
         size_t done = 0;
         while (done < size) {
             const size_t take = std::min(chunk_size, size - done);
+            GGML_ASSERT(take > 0 && take <= chunk_size);
             memcpy(buf, d + done, take);
             buf_used = take;
             buf_off  = file_off + done;
             flush_chunk();
             done += take;
         }
+        GGML_ASSERT(done == size);
     }
 
     // feed bytes into the meta record parser; returns true when the section
@@ -3927,6 +3938,8 @@ private:
             if (rec_len > 0 && rec_stage.size() == rec_len) {
                 GGML_ASSERT(meta_rec_idx < valid_cells.size());
                 const uint32_t cell = valid_cells[meta_rec_idx];
+                GGML_ASSERT(cell < lay.n_used);
+                GGML_ASSERT((size_t) cell * lay.meta_size + rec_len <= meta_region.size());
                 memcpy(meta_region.data() + (size_t) cell * lay.meta_size, rec_stage.data(), rec_len);
                 rec_stage.clear();
                 rec_len = 0;
@@ -3966,9 +3979,11 @@ private:
         // no matching old entry (no old file, or shifted boundaries): old
         // bytes past the old file size are treated as zeros, so the buffer is
         // pre-zeroed and only the overlap is read
+        GGML_ASSERT(buf_used > 0 && buf_used <= chunk_size);
         memset(oldbuf, 0, buf_used);
         if (old != nullptr && buf_off < old_size) {
             const size_t n_overlap = std::min(buf_used, old_size - buf_off);
+            GGML_ASSERT(n_overlap <= chunk_size);
             old->seek(buf_off, SEEK_SET);
             old->read_raw(oldbuf, n_overlap);
         }
@@ -4281,15 +4296,19 @@ public:
         if (size == 0) {
             return;
         }
+        GGML_ASSERT(src != nullptr);
         if (!enabled) {
             inner.write(src, size);
             return;
         }
         item it;
         it.data.assign((const uint8_t *) src, (const uint8_t *) src + size);
+        it.size = size;
+        GGML_ASSERT(it.data.size() == size);
         it.ready = true;
         {
             std::lock_guard<std::mutex> lk(mtx);
+            GGML_ASSERT(!finished);
             q.push_back(std::move(it));
         }
         cv_worker.notify_one();
@@ -4300,6 +4319,8 @@ public:
         if (size == 0) {
             return;
         }
+        GGML_ASSERT(tensor != nullptr);
+        GGML_ASSERT(offset + size <= (size_t) ggml_nelements(tensor) * ggml_type_size(tensor->type));
         if (!enabled) {
             temp.resize(size);
             ggml_backend_tensor_get(tensor, temp.data(), offset, size);
@@ -4312,6 +4333,7 @@ public:
         it.size = size;
         {
             std::lock_guard<std::mutex> lk(mtx);
+            GGML_ASSERT(!finished);
             q.push_back(std::move(it));
         }
         cv_worker.notify_one();
@@ -4381,6 +4403,7 @@ private:
         int slot = -1;
         {
             std::unique_lock<std::mutex> lk(mtx);
+            GGML_ASSERT(!q.empty());
             cv_drain.wait(lk, [this] { return q.front().ready || eptr != nullptr; });
             if (eptr != nullptr) {
                 return;
@@ -4389,13 +4412,19 @@ private:
             q.pop_front();
             slot = it.slot;
         }
+        GGML_ASSERT(it.ready);
         const int64_t t0 = ggml_time_us();
         try {
             if (slot >= 0) {
                 // the slot stays ours until the write is done: the worker may
                 // resize it for the next fetch as soon as it is released
+                GGML_ASSERT(it.t != nullptr);
+                GGML_ASSERT(it.size > 0);
+                GGML_ASSERT(slots[slot].size() == it.size);
                 inner.write(slots[slot].data(), it.size);
             } else {
+                GGML_ASSERT(it.t == nullptr);
+                GGML_ASSERT(it.data.size() > 0);
                 inner.write(it.data.data(), it.data.size());
             }
         } catch (...) {
@@ -4425,6 +4454,10 @@ private:
         cv_worker.notify_all();
         drain_to(0);
         worker.join();
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            GGML_ASSERT(q.empty());
+        }
         if (propagate && eptr) {
             std::exception_ptr e = eptr;
             eptr = nullptr;
@@ -4470,9 +4503,13 @@ private:
                 }
                 it->slot = free_slots.back();
                 free_slots.pop_back();
+                GGML_ASSERT(it->slot >= 0 && it->slot < (int) slots.size());
+                GGML_ASSERT(it->size > 0);
                 slots[it->slot].resize(it->size);
                 s = it->slot;
             }
+            GGML_ASSERT(s >= 0 && s < (int) slots.size());
+            GGML_ASSERT(slots[s].size() == it->size);
             const int64_t t0 = ggml_time_us();
             try {
                 ggml_backend_tensor_get(it->t, slots[s].data(), it->t_off, it->size);
