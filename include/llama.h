@@ -46,7 +46,10 @@
 #define LLAMA_SESSION_VERSION 11
 
 #define LLAMA_STATE_SEQ_MAGIC   LLAMA_FILE_MAGIC_GGSQ
-#define LLAMA_STATE_SEQ_VERSION 4
+// v9: the per-layer type/row headers of the KV and recurrent sections are
+// stored once in the section descriptor (they are constant across layers),
+// so the data phase is a headerless row stream
+#define LLAMA_STATE_SEQ_VERSION 9
 
 // differential slot save format: every section is preallocated (sparse) to the
 // KV capacity so offsets are stable; re-saves rewrite only the changed 16 MiB
@@ -67,6 +70,13 @@
 // rows when (and only when) the model has recurrent memory, so the layout is
 // implied by the model rather than a second version.
 #define LLAMA_STATE_SEQ_VERSION_DIFF3 7
+
+// differential slot save v4: like 7, but the per-layer type/row headers of
+// the KV and recurrent sections are hoisted into the section descriptor
+// (stored once, they are constant across layers), so the data phase is a
+// headerless row stream and the load needs no mid-stream descriptor reads.
+// Versions 5-7 (per-layer headers) are no longer loaded.
+#define LLAMA_STATE_SEQ_VERSION_DIFF4 8
 
 #ifdef __cplusplus
 extern "C" {

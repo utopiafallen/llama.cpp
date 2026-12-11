@@ -117,16 +117,34 @@ public:
 
         // fixed size, independent of the capacity: the section holds one
         // logical rolling-tail cell per sequence (plus its pending rows in
-        // the v6 layout) at a stable base, so it can be diffed in place
+        // the v6 layout) at a stable base, so it can be diffed in place.
+        // v8: the type/row headers are stored once in the section
+        // descriptor, the per-layer rows are headerless
         uint64_t size() const {
-            uint64_t res = 4 + meta_size + 8; // cell_count, meta, desc (s_trans, n_layer)
+            bool has_r = false;
+            bool has_s = false;
             for (const auto & l : layers) {
-                if (l.has_r) { res += 12 + l.r_row + (l.has_p ? 8 + l.p_row : 0); }
-                if (l.has_s) { res += 12 + l.s_row; }
+                has_r = has_r || l.has_r;
+                has_s = has_s || l.has_s;
+            }
+
+            uint64_t res = 4 + meta_size + 8; // cell_count, meta, desc (s_trans, n_layer)
+            if (has_r) {
+                res += 4 + 8 + 8; // r_type, r_row, p_row
+            }
+            if (has_s) {
+                res += 4 + 8; // s_type, s_row
+            }
+            if (c_rows) {
+                res += 8 * 3; // spk_row, spv_row, spgb_row
+            }
+            for (const auto & l : layers) {
+                if (l.has_r) { res += l.r_row + (l.has_p ? l.p_row : 0); }
+                if (l.has_s) { res += l.s_row; }
                 if (c_rows) {
-                    if (l.has_spk)  { res += 8 + l.spk_row; }
-                    if (l.has_spv)  { res += 8 + l.spv_row; }
-                    if (l.has_spgb) { res += 8 + l.spgb_row; }
+                    if (l.has_spk)  { res += l.spk_row; }
+                    if (l.has_spv)  { res += l.spv_row; }
+                    if (l.has_spgb) { res += l.spgb_row; }
                 }
             }
             return res;
