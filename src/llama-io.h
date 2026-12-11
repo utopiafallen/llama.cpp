@@ -130,7 +130,9 @@ struct seq_diff_hash_state {
 // is needed.
 //
 // invariants:
-//   - the worker is the only thread that touches the file handle
+//   - the worker is the only thread that reads the file handle via the ring;
+//     read_sync() is the sole main-thread file access and only runs once the
+//     worker has no in-flight read
 //   - items are read and consumed in push order, so the caller's hash updates
 //     stay in canonical stream order (the worker never touches the hash)
 //   - the caller's item buffers must stay alive until the pipe is finished;
@@ -174,8 +176,10 @@ public:
     // bytes are there (used for the small header fields)
     void read(void * dst, uint64_t pos, size_t size);
 
-    // synchronous read + apply (used when the pipeline is disabled): reads
-    // the bytes into a pipe-owned buffer and runs apply() on them
+    // synchronous read + apply for the small header fields: bypasses the
+    // ring; when the pipeline is on, waits until the worker has no in-flight
+    // read (the worker owns the file handle), then reads into a pipe-owned
+    // buffer and runs apply() on the bytes
     void read_sync(uint64_t pos, size_t size, const std::function<void(const uint8_t *, size_t)> & apply);
 
     // stop the worker after it has drained the claimed items, join it and

@@ -3545,14 +3545,14 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// differential slot save (seq state v5/v6/v7)
+// differential slot save (seq state v8)
 // ---------------------------------------------------------------------------
 //
 // file layout (all little-endian); every section is sized by the capacity C,
 // so every offset is independent of the used token count n:
 //   off  size  field
 //   0    4     magic (LLAMA_STATE_SEQ_MAGIC)
-//   4    4     version (5/6/7)
+//   4    4     version (8)
 //   8    8     KV section size (file_size)
 //   16   8     used_hash (over the valid stream; written last)
 //   24   4     capacity C
@@ -3560,20 +3560,22 @@ private:
 //   32   4     n_stream
 //   36   4     cell_count (valid cells)
 //   40   4     meta_size (fixed per-cell meta slot)
-//   44   4     chunk table count T (v7; v5/v6 start the token section at 44)
-//   48   20*T  chunk table (v7): per chunk, [u64 hash][u64 file_off][u32 len],
+//   44   4     chunk table count T
+//   48   20*T  chunk table: per chunk, [u64 hash][u64 file_off][u32 len],
 //              in stream order; a re-save re-hashes each chunk and reuses a
 //              matching entry instead of reading the old chunk
 //   ...  4*C   tokens (valid prefix [0, n))
 //   ...  C*ms  meta slots (slot i is valid iff its n_seq_id != 0)
-//   ...  16    descriptor: v_trans, n_layer, n_rot_k, n_rot_v
-//   ...  ...   per layer: [4B k_type][8B k_row][C x k_row]
-//   ...  ...   per layer: [4B v_type][8B v_row][C x v_row]
+//   ...  ...   descriptor (v8, stored once): v_trans, n_layer, n_rot_k,
+//              n_rot_v, k_type, k_row, (has_v ? v_type, v_row :
+//              v_type, v_el, n_embd_v_gqa x n_layer)
+//   ...  ...   per layer: [C x k_row]
+//   ...  ...   per layer: [C x v_row]
 //
-// The serializer emits the regular (v4-style) stream with the valid cells
+// The serializer emits the compact stream with the valid cells
 // only; llama_io_write_diff maps each byte to its fixed file position and
-// diffs chunk_size (16 MiB) blocks against the old file's chunk table (v7)
-// or its raw bytes (v5/v6), writing only the changed ones in place. The
+// diffs chunk_size (16 MiB) blocks against the old file's chunk table,
+// writing only the changed ones in place. The
 // unused tail [n, C) is never emitted and never touched: it stays a sparse
 // hole (or stale data no load will read, since reads are bounded by
 // min(n, C_runtime)).
@@ -3585,6 +3587,22 @@ private:
 // slots matter: a cell that was valid in an earlier save but became invalid
 // (context compaction, shrink) must read back as invalid, so its slot is
 // rewritten to zero. Slots in [n, C) are never rewritten.
+// the descriptor size in bytes: v8 stores the (constant) type/row headers
+// once, in the descriptor
+static uint64_t llama_seq_diff_desc_size(
+        const std::vector<llama_kv_cache::save_layout::layer> & layers,
+        bool                                                   v_trans) {
+    bool has_v = false;
+    for (const auto & l : layers) {
+        has_v = has_v || l.has_v;
+    }
+    uint64_t res = 16 + 12; // desc, k type/row
+    if (has_v) {
+        res += v_trans ? 8 + 4 * (uint64_t) layers.size() : 12;
+    }
+    return res;
+}
+
 // the number of diff chunks the state stream produces: every region is
 // split at chunk_size boundaries (the diff writer flushes a chunk when a
 // region completes or the chunk buffer fills), so the count is the sum of
@@ -3610,9 +3628,8 @@ static size_t llama_seq_diff_n_chunks(
     if (n_used > 0) {
         t += chunks_of((uint64_t) n_used * meta_size);
     }
-    t += chunks_of(16); // descriptor
+    t += chunks_of(llama_seq_diff_desc_size(layers, v_trans)); // descriptor
     for (const auto & l : layers) {
-        t += chunks_of(12); // k header
         for (const auto & r : ranges) {
             t += chunks_of((uint64_t) (r.second - r.first) * l.k_row);
         }
@@ -3621,7 +3638,6 @@ static size_t llama_seq_diff_n_chunks(
         if (!l.has_v) {
             continue;
         }
-        t += chunks_of(12); // v header
         for (const auto & r : ranges) {
             if (v_trans) {
                 for (uint32_t j = 0; j < l.n_embd_v_gqa; ++j) {
@@ -3680,15 +3696,15 @@ public:
         table.reserve(n_chunks);
         meta_base = data_base + 4 * (uint64_t) lay.C;
         desc_base = meta_base + (uint64_t) lay.C * lay.meta_size;
-        k_base    = desc_base + 16;
+        k_base    = desc_base + llama_seq_diff_desc_size(lay.layers, lay.v_trans);
         v_base    = k_base;
         for (const auto & l : lay.layers) {
-            v_base += 12 + (uint64_t) lay.C * l.k_row;
+            v_base += (uint64_t) lay.C * l.k_row;
         }
         recr_base = v_base;
         for (const auto & l : lay.layers) {
             if (l.has_v) {
-                recr_base += 12 + (uint64_t) lay.C * l.v_row;
+                recr_base += (uint64_t) lay.C * l.v_row;
             }
         }
 
@@ -3796,11 +3812,11 @@ public:
     }
 
     size_t n_bytes_written = 0;
-    uint64_t data_base = 0; // file offset of the token section (after the v7 table)
+    uint64_t data_base = 0; // file offset of the token section (after the chunk table)
     const std::vector<std::array<uint64_t, 3>> & chunk_table() const { return table; }
 
 private:
-    enum class sec { TOKENS, NSTREAM, CCOUNT, META, DESC, KH, KD, VH, VD, RCR, END };
+    enum class sec { TOKENS, NSTREAM, CCOUNT, META, DESC, KD, VD, RCR, END };
 
     struct llama_file & dst;
     struct llama_file * old;   // existing file to diff against, or nullptr
@@ -3822,7 +3838,7 @@ private:
     size_t   buf_used = 0;
     uint64_t buf_off  = 0; // file offset where buf[0] lands
 
-    // the new chunk table, in stream order, written into the v7 header
+    // the new chunk table, in stream order, written into the header
     std::vector<std::array<uint64_t, 3>> table;
 
     sec      s;
@@ -3868,7 +3884,7 @@ private:
                 meta_region.clear();
                 s = sec::DESC;
                 reg_off   = desc_base;
-                reg_total = 16;
+                reg_total = llama_seq_diff_desc_size(lay.layers, lay.v_trans);
                 reg_recv  = 0;
                 return true;
             }
@@ -3957,17 +3973,17 @@ private:
 
     void set_kd_region() {
         const auto & r = lay.ranges[range_idx];
-        reg_off = k_layer_off(k_layer) + 12 + (uint64_t) r.first * k_row;
+        reg_off = k_layer_off(k_layer) + (uint64_t) r.first * k_row;
         reg_total = (uint64_t) (r.second - r.first) * k_row;
         reg_recv = 0;
     }
     void set_vd_region() {
         const auto & r = lay.ranges[range_idx];
         if (lay.v_trans) {
-            reg_off = v_layer_off(v_layer) + 12 + ((uint64_t) r.first + (uint64_t) v_j * lay.C) * v_el;
+            reg_off = v_layer_off(v_layer) + ((uint64_t) r.first + (uint64_t) v_j * lay.C) * v_el;
             reg_total = (uint64_t) (r.second - r.first) * v_el;
         } else {
-            reg_off = v_layer_off(v_layer) + 12 + (uint64_t) r.first * v_row;
+            reg_off = v_layer_off(v_layer) + (uint64_t) r.first * v_row;
             reg_total = (uint64_t) (r.second - r.first) * v_row;
         }
         reg_recv = 0;
@@ -3975,12 +3991,10 @@ private:
     void finish_v_layer() {
         v_layer = next_v_idx(v_layer + 1);
         if (v_layer < (uint32_t) lay.layers.size()) {
-            s = sec::VH;
-            reg_off = v_layer_off(v_layer);
-            reg_total = 12;
-            reg_recv = 0;
             v_j = 0;
             range_idx = 0;
+            s = sec::VD;
+            set_vd_region();
         } else if (lay.recr) {
             s = sec::RCR;
             reg_off   = recr_base;
@@ -4042,6 +4056,8 @@ private:
             break;
         }
         case sec::DESC: {
+            // v8: the descriptor carries the (constant) type/row headers;
+            // validate them all here, the data that follows is headerless
             uint32_t vt = 0, nl = 0, nrk = 0, nrv = 0;
             memcpy(&vt, buf, 4);
             memcpy(&nl, buf + 4, 4);
@@ -4053,24 +4069,51 @@ private:
             if ((vt != 0) != lay.v_trans) {
                 throw std::runtime_error("seq save diff: v_trans mismatch");
             }
-            k_layer = 0;
-            range_idx = 0;
-            s = sec::KH;
-            reg_off = k_layer_off(0);
-            reg_total = 12;
-            reg_recv = 0;
-            break;
-        }
-        case sec::KH: {
-            uint32_t kt = 0;
-            uint64_t kr = 0;
-            memcpy(&kt, buf, 4);
-            memcpy(&kr, buf + 4, 8);
-            const auto & ll = lay.layers[k_layer];
-            if ((uint32_t) ll.k_type != kt || ll.k_row != kr) {
-                throw std::runtime_error("seq save diff: k type/row mismatch");
+            uint32_t kt = 0, vtype = 0;
+            uint64_t kr = 0, vr = 0;
+            memcpy(&kt, buf + 16, 4);
+            memcpy(&kr, buf + 20, 8);
+            bool has_v = false;
+            for (uint32_t li = 0; li < (uint32_t) lay.layers.size(); ++li) {
+                const auto & l = lay.layers[li];
+                if ((uint32_t) l.k_type != kt || l.k_row != kr) {
+                    LLAMA_LOG_ERROR("desc v8: K mismatch at layer %u: file kt=%u kr=%llu, runtime k_type=%d k_row=%llu\n",
+                        li, kt, (unsigned long long) kr, (int) l.k_type, (unsigned long long) l.k_row);
+                    throw std::runtime_error("seq save diff: k type/row mismatch");
+                }
+                has_v = has_v || l.has_v;
             }
             k_row = kr;
+            if (has_v) {
+                memcpy(&vtype, buf + 28, 4);
+                if (!lay.v_trans) {
+                    memcpy(&vr, buf + 32, 8);
+                    v_row = vr;
+                    for (const auto & l : lay.layers) {
+                        if (l.has_v && ((uint32_t) l.v_type != vtype || l.v_row != vr)) {
+                            throw std::runtime_error("seq save diff: v type/row mismatch");
+                        }
+                    }
+                } else {
+                    uint32_t vel = 0;
+                    memcpy(&vel, buf + 32, 4);
+                    v_el = vel;
+                    for (uint32_t li = 0; li < (uint32_t) lay.layers.size(); ++li) {
+                        const auto & l = lay.layers[li];
+                        if (!l.has_v) {
+                            continue;
+                        }
+                        uint32_t nv = 0;
+                        memcpy(&nv, buf + 36 + 4 * li, 4);
+                        if ((uint32_t) l.v_type != vtype || l.v_el != vel || l.n_embd_v_gqa != nv) {
+                            throw std::runtime_error("seq save diff: v transposed layout mismatch");
+                        }
+                    }
+                }
+            }
+            k_layer = 0;
+            v_layer = 0;
+            v_j = 0;
             range_idx = 0;
             s = sec::KD;
             set_kd_region();
@@ -4084,20 +4127,17 @@ private:
             }
             ++k_layer;
             if (k_layer < (uint32_t) lay.layers.size()) {
-                s = sec::KH;
-                reg_off = k_layer_off(k_layer);
-                reg_total = 12;
-                reg_recv = 0;
+                range_idx = 0;
+                s = sec::KD;
+                set_kd_region();
                 break;
             }
             v_layer = next_v_idx(0);
             if (v_layer < (uint32_t) lay.layers.size()) {
-                s = sec::VH;
-                reg_off = v_layer_off(v_layer);
-                reg_total = 12;
-                reg_recv = 0;
                 v_j = 0;
                 range_idx = 0;
+                s = sec::VD;
+                set_vd_region();
             } else if (lay.recr) {
                 s = sec::RCR;
                 reg_off   = recr_base;
@@ -4107,34 +4147,6 @@ private:
                 s = sec::END;
                 reg_total = 0;
             }
-            break;
-        }
-        case sec::VH: {
-            uint32_t vt = 0;
-            uint32_t a = 0;
-            uint32_t b = 0;
-            uint64_t vr = 0;
-            const auto & ll = lay.layers[v_layer];
-            if (!lay.v_trans) {
-                memcpy(&vt, buf, 4);
-                memcpy(&vr, buf + 4, 8);
-                if ((uint32_t) ll.v_type != vt || ll.v_row != vr) {
-                    throw std::runtime_error("seq save diff: v type/row mismatch");
-                }
-                v_row = vr;
-            } else {
-                memcpy(&vt, buf, 4);
-                memcpy(&a, buf + 4, 4);
-                memcpy(&b, buf + 8, 4);
-                if ((uint32_t) ll.v_type != vt || ll.v_el != a || ll.n_embd_v_gqa != b) {
-                    throw std::runtime_error("seq save diff: v transposed layout mismatch");
-                }
-                v_el = a;
-            }
-            range_idx = 0;
-            v_j = 0;
-            s = sec::VD;
-            set_vd_region();
             break;
         }
         case sec::VD: {
@@ -4176,7 +4188,7 @@ private:
     uint64_t k_layer_off(uint32_t idx) const {
         uint64_t off = k_base;
         for (uint32_t l = 0; l < idx; ++l) {
-            off += 12 + (uint64_t) lay.C * lay.layers[l].k_row;
+            off += (uint64_t) lay.C * lay.layers[l].k_row;
         }
         return off;
     }
@@ -4184,7 +4196,7 @@ private:
         uint64_t off = v_base;
         for (uint32_t l = 0; l < idx; ++l) {
             if (lay.layers[l].has_v) {
-                off += 12 + (uint64_t) lay.C * lay.layers[l].v_row;
+                off += (uint64_t) lay.C * lay.layers[l].v_row;
             }
         }
         return off;
@@ -5006,13 +5018,13 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
             return 0;
         }
         if (version != LLAMA_STATE_SEQ_VERSION &&
-            (version < LLAMA_STATE_SEQ_VERSION_DIFF || version > LLAMA_STATE_SEQ_VERSION_DIFF3)) {
-            LLAMA_LOG_ERROR("%s: unknown version for sequence state file: %u\n", __func__, version);
+            version != LLAMA_STATE_SEQ_VERSION_DIFF4) {
+            LLAMA_LOG_ERROR("%s: unknown version for sequence state file: %u (versions 4-7 with per-layer headers are no longer supported; re-save the slot)\n", __func__, version);
             return 0;
         }
     }
 
-    if (version >= LLAMA_STATE_SEQ_VERSION_DIFF && version <= LLAMA_STATE_SEQ_VERSION_DIFF3) {
+    if (version == LLAMA_STATE_SEQ_VERSION_DIFF4) {
         return state_seq_load_file_diff(file, seq_id, version, tokens_out, n_token_capacity, n_token_count_out);
     }
 
@@ -5056,9 +5068,9 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
     return file.tell();
 }
 
-// load the differential (v5/v6/v7) seq state: capacity-preallocated layout,
+// load the differential (v8) seq state: capacity-preallocated layout,
 // reads bounded by min(used, runtime capacity); verifies the trailing
-// used_hash; the v7 header's chunk table is ignored by the load
+// used_hash; the header's chunk table is ignored by the load
 size_t llama_context::state_seq_load_file_diff(
         llama_file &   file,
         llama_seq_id   seq_id,
@@ -5115,10 +5127,10 @@ size_t llama_context::state_seq_load_file_diff(
     file.read_raw(&cell_count, 4);
     file.read_raw(&meta_size_f, 4);
 
-    // the v7 header carries the chunk table right after the fixed header; the
-    // table is ignored by the load, only its size shifts the data region
+    // the v8 header carries the chunk table right after the fixed header;
+    // the table is ignored by the load, only its size shifts the data region
     uint64_t data_base = 44;
-    if (version == LLAMA_STATE_SEQ_VERSION_DIFF3) {
+    if (version == LLAMA_STATE_SEQ_VERSION_DIFF4) {
         uint32_t n_chunk = 0;
         file.seek(44, SEEK_SET);
         file.read_raw(&n_chunk, 4);
@@ -5144,31 +5156,22 @@ size_t llama_context::state_seq_load_file_diff(
     }
 
     // verify the whole layout: expected kv section size must match the file
-    uint64_t expect = data_base + 4*C + (uint64_t) C * meta_size_f + 16;
+    uint64_t expect = data_base + 4*C + (uint64_t) C * meta_size_f + llama_seq_diff_desc_size(lay_rt.layers, lay_rt.v_trans);
     for (const auto & l : lay_rt.layers) {
-        expect += 12 + (uint64_t) C * l.k_row;
+        expect += (uint64_t) C * l.k_row;
         if (l.has_v) {
-            expect += 12 + (uint64_t) C * l.v_row;
+            expect += (uint64_t) C * l.v_row;
         }
     }
 
     // the recurrent section (hybrid memory): present in the file whenever the
-    // runtime memory has a storable recurrent part. For v7 the layout is
-    // implied by the runtime model (no second version); for the older v5/v6
-    // the file version selects it (v6 carries the rs_replay pending rows)
+    // runtime memory has a storable recurrent part; its layout is implied by
+    // the runtime model
     auto * recrm = memory->diff_recurrent();
     const llama_memory_recurrent::save_layout_recr * recr_lay_rt = nullptr;
     llama_memory_recurrent::save_layout_recr recr_lay_rt_st;
     if (recrm) {
         if (recrm->recr_save_layout(C, recr_lay_rt_st)) {
-            const bool c_rows_f = (version == LLAMA_STATE_SEQ_VERSION_DIFF3)
-                ? recr_lay_rt_st.c_rows
-                : (version == LLAMA_STATE_SEQ_VERSION_DIFF2);
-            if (recr_lay_rt_st.c_rows != c_rows_f) {
-                LLAMA_LOG_ERROR("%s: file version %u does not match the runtime recurrent layout (c_rows = %d)\n",
-                        __func__, version, (int) recr_lay_rt_st.c_rows);
-                return 0;
-            }
             recr_lay_rt = &recr_lay_rt_st;
             expect += recr_lay_rt_st.size();
         } else if (!recrm->is_empty()) {
@@ -5186,13 +5189,8 @@ size_t llama_context::state_seq_load_file_diff(
 
     // running hash over the canonical valid stream:
     // [tokens][n_stream][cell_count][compact meta][data ...]
-    // the version selects the algorithm: FNV-1a (v5/v6) or XXH3 (v7)
     seq_diff_hash_state hstate;
-    const seq_diff_hash_state::algo_t algo =
-        (version == LLAMA_STATE_SEQ_VERSION_DIFF || version == LLAMA_STATE_SEQ_VERSION_DIFF2)
-        ? seq_diff_hash_state::algo_t::FNV1A
-        : seq_diff_hash_state::algo_t::XXH3;
-    hstate.init(algo);
+    hstate.init(seq_diff_hash_state::algo_t::XXH3);
     hstate.update(tokens_out, sizeof(llama_token) * n);
     {
         const uint32_t hdr[2] = { n_stream_f, cell_count };
@@ -5293,11 +5291,10 @@ size_t llama_context::state_seq_save_file_v4(llama_seq_id seq_id, const char * f
     return res;
 }
 
-// the default slot save: prefer the differential format (v5) whenever the
-// memory supports it, so the file format on disk never alternates between
-// v4 and v5 for the same slot; the v4 serializer remains the fallback for
-// memory classes without a diff-compatible KV layout (and v4 files stay
-// readable as legacy)
+// the default slot save: prefer the differential format whenever the memory
+// supports it, so the file format on disk never alternates between the two
+// for the same slot; the compact serializer remains the fallback for memory
+// classes without a diff-compatible KV layout
 size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count) {
     if (memory->diff_kv_cache() != nullptr) {
         llama_seq_save_stats stats;
@@ -5379,28 +5376,29 @@ bool llama_context::state_seq_save_file_diff(
 
     // expected KV section size; doubling as the layout identity for diff
     // eligibility (any model change moves the layout -> full rewrite). The
-    // v7 chunk table (20 B per chunk, sized by the layout) sits in the
+    // v8 chunk table (20 B per chunk, sized by the layout) sits in the
     // header, so it is part of the section size
     const size_t n_chunks = llama_seq_diff_n_chunks(
             n, n_valid, lay.meta_size, lay.ranges, lay.layers, lay.v_trans, recr_lay,
             LLAMA_SEQ_SAVE_DIFF_CHUNK_SIZE);
     const uint64_t data_base = 48 + 20 * (uint64_t) n_chunks;
-    uint64_t file_size = data_base + 4*C + (uint64_t) C * lay.meta_size + 16;
+    uint64_t file_size = data_base + 4*C + (uint64_t) C * lay.meta_size + llama_seq_diff_desc_size(lay.layers, lay.v_trans);
     for (const auto & l : lay.layers) {
-        file_size += 12 + (uint64_t) C * l.k_row;
+        file_size += (uint64_t) C * l.k_row;
         if (l.has_v) {
-            file_size += 12 + (uint64_t) C * l.v_row;
+            file_size += (uint64_t) C * l.v_row;
         }
     }
     if (recr_lay) {
         file_size += recr_lay->size();
     }
 
-    // the file version: the XXH3 + per-chunk table format (v7); the recurrent
-    // section carries the rs_replay pending rows when (and only when) the
-    // model has recurrent memory, so the layout is implied by the model
-    // (no second version)
-    const uint32_t file_version = LLAMA_STATE_SEQ_VERSION_DIFF3;
+    // the file version: the XXH3 + per-chunk table format (v7) with the
+    // per-layer headers hoisted into the section descriptors (v8); the
+    // recurrent section carries the rs_replay pending rows when (and only
+    // when) the model has recurrent memory, so the layout is implied by the
+    // model (no second version)
+    const uint32_t file_version = LLAMA_STATE_SEQ_VERSION_DIFF4;
     const int64_t t_save_layout = ggml_time_us();
 
     // probe the existing file for a diff-eligible header
@@ -5415,12 +5413,12 @@ bool llama_context::state_seq_save_file_diff(
         if (fp) {
             uint32_t magic = 0;
             uint32_t version = 0;
-            // any differential version with the same C and section size is
-            // diff-eligible; only a v7 file carries the chunk table that lets
-            // a re-save skip the old-file reads
+            // only a v8 file with the same C and section size is
+            // diff-eligible; the chunk table lets a re-save skip the
+            // old-file reads
             if (fread(&magic, 4, 1, fp) == 1 && fread(&version, 4, 1, fp) == 1 &&
                 magic == LLAMA_STATE_SEQ_MAGIC &&
-                version >= LLAMA_STATE_SEQ_VERSION_DIFF && version <= LLAMA_STATE_SEQ_VERSION_DIFF3) {
+                version == LLAMA_STATE_SEQ_VERSION_DIFF4) {
                 uint64_t fs = 0;
                 uint64_t h = 0;
                 uint32_t c = 0;
@@ -5432,7 +5430,7 @@ bool llama_context::state_seq_save_file_diff(
                     old_C = c;
                     old_n = nu;
                     can_diff = (c == C) && (fs == file_size);
-                    if (can_diff && version == LLAMA_STATE_SEQ_VERSION_DIFF3) {
+                    if (can_diff) {
                         uint32_t t = 0;
                         // bound the table: it must fit in the file and hold at
                         // most one entry per data chunk plus one per region
