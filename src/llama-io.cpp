@@ -36,13 +36,10 @@ static size_t now_us() {
     return (size_t) duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
-// both spinners wait for IO-scale work (the other thread's read or claim),
-// not for a hot lock: yield a few times, then a short sleep
+// one pause between condition checks: a 0-duration sleep yields the
+// remaining time slice to the other thread without blocking
 static void io_spin_wait() {
-    for (int i = 0; i < 32; ++i) {
-        std::this_thread::yield();
-    }
-    std::this_thread::sleep_for(std::chrono::nanoseconds(200));
+    std::this_thread::sleep_for(std::chrono::milliseconds(0));
 }
 
 llama_io_read_prefetch::llama_io_read_prefetch(struct llama_file & file, const char * env) : f(file) {
@@ -130,10 +127,21 @@ void llama_io_read_prefetch::read(void * dst, uint64_t pos, size_t size) {
 }
 
 void llama_io_read_prefetch::read_sync(uint64_t pos, size_t size, const std::function<void(const uint8_t *, size_t)> & apply) {
-    // the file handle is worker-owned when the pipeline is on - this path
-    // touches it directly, so it must only run with the pipeline disabled
-    GGML_ASSERT(!on);
     GGML_ASSERT(pos <= f.size() && size <= f.size() - pos);
+    if (on) {
+        // the file handle is worker-owned: wait until the worker has no
+        // in-flight read, then read directly (an idle worker spins without
+        // touching the handle, and the main thread is the only producer)
+        for (;;) {
+            if (failed.load(std::memory_order_acquire)) {
+                std::rethrow_exception(eptr);
+            }
+            if (head.load(std::memory_order_acquire) == tail.load(std::memory_order_acquire)) {
+                break;
+            }
+            io_spin_wait();
+        }
+    }
     temp.resize(size);
     const int64_t t0 = (int64_t) now_us();
     f.seek((size_t) pos, SEEK_SET);
