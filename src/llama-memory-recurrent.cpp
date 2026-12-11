@@ -1487,9 +1487,11 @@ struct llama_io_read_recr_v5 : public llama_io_read_i {
     // explicit flush or the destructor)
     llama_io_read_prefetch pipe;
     struct pending_t {
-        int           slot;
+        uint64_t      seq;
         ggml_tensor * tensor;
         size_t        offset;
+        size_t        size;
+        std::vector<uint8_t> buf; // the worker's destination, freed once the item is consumed
     };
     std::deque<pending_t> pending;
 
@@ -1505,9 +1507,14 @@ struct llama_io_read_recr_v5 : public llama_io_read_i {
             flush_pending();
         } catch (...) {
         }
+        // wait for the worker before the pending item buffers are destroyed
+        // below: a failure mid-flush can leave the worker reading into them
+        pipe.join();
     }
 
     void read(void * dst, size_t size) override {
+        GGML_ASSERT(size > 0);
+        GGML_ASSERT(base + size_read + size <= (uint64_t) f->size());
         flush_pending();
         pipe.read(dst, base + size_read, size);
         if (hash) {
@@ -1517,19 +1524,28 @@ struct llama_io_read_recr_v5 : public llama_io_read_i {
     }
 
     void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        GGML_ASSERT(tensor != nullptr);
+        GGML_ASSERT(offset + size <= (size_t) ggml_nelements(tensor) * ggml_type_size(tensor->type));
         if (size == 0) {
             return;
         }
+        GGML_ASSERT(base + size_read + size <= (uint64_t) f->size());
         if (pipe.enabled()) {
             if (pending.size() >= llama_io_read_prefetch::N_SLOTS) {
                 flush_pending();
             }
-            const int s = pipe.push(base + size_read, size);
-            pending.push_back({s, tensor, offset});
+            pending_t p;
+            p.tensor = tensor;
+            p.offset = offset;
+            p.size   = size;
+            p.buf.resize(size);
+            p.seq    = pipe.push(base + size_read, size, p.buf.data());
+            pending.push_back(std::move(p));
         } else {
             // the pipeline is disabled: the read is synchronous and there is
             // no worker to overlap, so apply the set right away
             pipe.read_sync(base + size_read, size, [&](const uint8_t * buf, size_t n) {
+                GGML_ASSERT(n == size);
                 if (hash) {
                     hash->update(buf, n);
                 }
@@ -1543,14 +1559,16 @@ struct llama_io_read_recr_v5 : public llama_io_read_i {
     // tensor_set); the caller's hash stays single-threaded and in order
     void flush_pending() {
         while (!pending.empty()) {
-            pending_t p = pending.front();
-            pending.pop_front();
-            pipe.consume(p.slot, [&](const uint8_t * buf, size_t n) {
+            pending_t & p = pending.front();
+            GGML_ASSERT(p.tensor != nullptr);
+            GGML_ASSERT(p.offset + p.size <= (size_t) ggml_nelements(p.tensor) * ggml_type_size(p.tensor->type));
+            pipe.consume(p.seq, [&]() {
                 if (hash) {
-                    hash->update(buf, n);
+                    hash->update(p.buf.data(), p.buf.size());
                 }
-                ggml_backend_tensor_set(p.tensor, buf, p.offset, n);
+                ggml_backend_tensor_set(p.tensor, p.buf.data(), p.offset, p.buf.size());
             });
+            pending.pop_front();
         }
     }
 
