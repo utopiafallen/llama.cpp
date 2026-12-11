@@ -2553,9 +2553,11 @@ struct llama_io_read_v5view : public llama_io_read_i {
     // the current one
     llama_io_read_prefetch pipe;
     struct pending_t {
-        int           slot;
+        uint64_t      seq;
         ggml_tensor * tensor;
         size_t        offset;
+        size_t        size;
+        std::vector<uint8_t> buf; // the worker's destination, freed once the item is consumed
     };
     std::deque<pending_t> pending;
 
@@ -2583,6 +2585,9 @@ struct llama_io_read_v5view : public llama_io_read_i {
             flush_pending();
         } catch (...) {
         }
+        // wait for the worker before the pending item buffers are destroyed
+        // below: a failure mid-flush can leave the worker reading into them
+        pipe.join();
     }
 
     uint64_t desc_base() const { return data_base + 4*C + (uint64_t) C * meta_size; }
@@ -2637,6 +2642,7 @@ struct llama_io_read_v5view : public llama_io_read_i {
     }
 
     void read(void * dst, size_t size) override {
+        GGML_ASSERT(size > 0);
         flush_pending();
         size_t got = 0;
         while (got < size) {
@@ -2647,6 +2653,8 @@ struct llama_io_read_v5view : public llama_io_read_i {
                 throw std::runtime_error("seq load v5: unexpected trailing read");
             }
             const size_t take = std::min<size_t>(size - got, (size_t) field_rem);
+            GGML_ASSERT(take > 0);
+            GGML_ASSERT(field_off + take <= f.size());
             pipe.read((uint8_t *) dst + got, field_off, take);
             if (hash) {
                 hash->update((const uint8_t *) dst + got, take);
@@ -2655,20 +2663,23 @@ struct llama_io_read_v5view : public llama_io_read_i {
             field_rem -= take;
             got += take;
         }
+        GGML_ASSERT(got == size);
     }
 
     // apply the deferred tensor reads in stream order (hash update +
     // tensor_set); the caller's hash stays single-threaded and in order
     void flush_pending() {
         while (!pending.empty()) {
-            pending_t p = pending.front();
-            pending.pop_front();
-            pipe.consume(p.slot, [&](const uint8_t * buf, size_t n) {
+            pending_t & p = pending.front();
+            GGML_ASSERT(p.tensor != nullptr);
+            GGML_ASSERT(p.offset + p.size <= (size_t) ggml_nelements(p.tensor) * ggml_type_size(p.tensor->type));
+            pipe.consume(p.seq, [&]() {
                 if (hash) {
-                    hash->update(buf, n);
+                    hash->update(p.buf.data(), p.buf.size());
                 }
-                ggml_backend_tensor_set(p.tensor, buf, p.offset, n);
+                ggml_backend_tensor_set(p.tensor, p.buf.data(), p.offset, p.buf.size());
             });
+            pending.pop_front();
         }
     }
 
@@ -2731,6 +2742,9 @@ struct llama_io_read_v5view : public llama_io_read_i {
     }
 
     void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        GGML_ASSERT(ph == ph_t::K || ph == ph_t::V);
+        GGML_ASSERT(tensor != nullptr);
+        GGML_ASSERT(offset + size <= (size_t) ggml_nelements(tensor) * ggml_type_size(tensor->type));
         if (ph != ph_t::K && ph != ph_t::V) {
             throw std::runtime_error("seq load v5: unexpected tensor read");
         }
@@ -2745,6 +2759,7 @@ struct llama_io_read_v5view : public llama_io_read_i {
         uint32_t cell = cur_cell;
         const uint64_t row = (ph == ph_t::K) ? layers[L].k_row
                              : (v_trans ? layers[vL].v_el : layers[vL].v_row);
+        GGML_ASSERT(row > 0);
         size_t rem  = size;
         size_t done = 0;
         while (rem > 0) {
@@ -2752,22 +2767,32 @@ struct llama_io_read_v5view : public llama_io_read_i {
                 throw std::runtime_error("seq load v5: ran out of source ranges");
             }
             const auto & r = ranges[ci];
+            GGML_ASSERT(cell >= r.first && cell < r.second);
             const uint64_t avail = (uint64_t) (r.second - cell) * row;
+            GGML_ASSERT(avail > 0);
             size_t take = (size_t) std::min<uint64_t>(rem, avail);
             if (row <= CHUNK && take > CHUNK) {
                 take = (size_t) (CHUNK / row) * row;
             }
+            GGML_ASSERT(take > 0 && take <= rem);
             const uint64_t pos = data_file_pos(cell);
+            GGML_ASSERT(pos + take <= f.size());
             if (pipe.enabled()) {
                 if (pending.size() >= llama_io_read_prefetch::N_SLOTS) {
                     flush_pending();
                 }
-                const int s = pipe.push(pos, take);
-                pending.push_back({s, tensor, offset + done});
+                pending_t p;
+                p.tensor = tensor;
+                p.offset = offset + done;
+                p.size   = take;
+                p.buf.resize(take);
+                p.seq    = pipe.push(pos, take, p.buf.data());
+                pending.push_back(std::move(p));
             } else {
                 // the pipeline is disabled: the read is synchronous and there
                 // is no worker to overlap, so apply the set right away
                 pipe.read_sync(pos, take, [&](const uint8_t * buf, size_t n) {
+                    GGML_ASSERT(n == take);
                     if (hash) {
                         hash->update(buf, n);
                     }
@@ -2776,6 +2801,7 @@ struct llama_io_read_v5view : public llama_io_read_i {
             }
             done += take;
             rem  -= take;
+            GGML_ASSERT(done <= size);
             cell += (uint32_t) (take / row);
             if (cell == r.second) {
                 ++ci;
@@ -2784,10 +2810,12 @@ struct llama_io_read_v5view : public llama_io_read_i {
                 }
             }
         }
+        GGML_ASSERT(rem == 0 && done == size);
         range_idx = ci;
         cur_cell  = cell;
         if (ph == ph_t::V && v_trans && range_idx == ranges.size()) {
             // this element row (j) is complete; advance to the next one
+            GGML_ASSERT(v_j < layers[vL].n_embd_v_gqa);
             ++v_j;
             if (v_j < layers[vL].n_embd_v_gqa) {
                 range_idx = 0;

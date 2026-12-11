@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -110,18 +111,38 @@ struct seq_diff_hash_state {
 // ---------------------------------------------------------------------------
 //
 // The restore serializers (llama_io_read_v5view, llama_io_read_recr_v5)
-// interleave small file reads (headers) with tensor reads (data) and every
+// interleave small file reads (headers) with tensor reads (data), and every
 // tensor read ends in a blocking host->device copy (ggml_backend_tensor_set).
 // This class overlaps the file reads with that copy: a single worker thread
-// owns the file handle and fills a ring of slot buffers ahead of the
-// consumer, which drains the items in stream order and does the hash update
-// and tensor_set itself.
+// owns the file handle and reads into caller-provided buffers ahead of the
+// caller, which does the hash update and tensor_set itself.
+//
+// The ring is tracked with two monotonic u64 cursors, each written by exactly
+// one thread:
+//   tail - the caller: the next slot to claim; push() writes the item
+//          (pos, size, dst) into slots[tail % N_SLOTS], advances tail and
+//          returns the old value as the work handle
+//   head - the worker: the number of claimed items it has read; it works
+//          while head < tail, starting from head
+// The slot index of a cursor is cursor % N_SLOTS; the ring holds the items
+// [head, tail). The caller knows its item is ready when handle < head. The
+// cursors only grow for the lifetime of the ring, so no wraparound handling
+// is needed.
 //
 // invariants:
 //   - the worker is the only thread that touches the file handle
-//   - items are filled in the order they are pushed and the consumer drains
-//     them in the same order, so the caller's hash updates stay in canonical
-//     stream order (the worker never touches the hash)
+//   - items are read and consumed in push order, so the caller's hash updates
+//     stay in canonical stream order (the worker never touches the hash)
+//   - the caller's item buffers must stay alive until the pipe is finished;
+//     the caller joins the pipe (finish()/join()) before freeing them
+//   - the caller is both producer and consumer: it must not claim more than
+//     N_SLOTS items before consuming (a claim that waited for space would
+//     wait on itself)
+//
+// There are no locks or condvars: both threads spin-wait with short sleeps
+// on the atomic cursors, and each cursor transition (release store by the
+// writer, acquire load by the reader) publishes the slot descriptor / the
+// buffer data to the other thread.
 //
 // LLAMA_SLOT_LOAD_PREFETCH=0 disables the pipeline (synchronous reads);
 // the save-side callers pass their own env name (LLAMA_SLOT_SAVE_PREFETCH)
@@ -137,61 +158,62 @@ public:
 
     bool enabled() const;
 
+    // claim a ring slot and queue a read of `size` bytes at `pos` into a
+    // caller-owned buffer that must stay alive until the read is consumed;
+    // returns the work handle
+    uint64_t push(uint64_t pos, size_t size, void * dst);
+
+    // spin until the claimed read has landed in the caller buffer
+    void wait_ready(uint64_t handle);
+
+    // wait for the item, run apply() (e.g. hash update + tensor_set) and
+    // time it; items are consumed in push order
+    void consume(uint64_t handle, const std::function<void()> & apply);
+
     // read `size` bytes at `pos` into the caller's `dst`; blocks until the
-    // worker has read them (used for the small header fields)
+    // bytes are there (used for the small header fields)
     void read(void * dst, uint64_t pos, size_t size);
 
-    // enqueue a read of `size` bytes at `pos` into a ring slot; returns the
-    // slot index. The worker fills it; the consumer drains with consume()
-    int push(uint64_t pos, size_t size);
-
-    // wait until the pushed slot is filled, run apply(buf, size) on the data
-    // (e.g. hash update + tensor_set) and release the slot
-    void consume(int slot, const std::function<void(const uint8_t *, size_t)> & apply);
-
     // synchronous read + apply (used when the pipeline is disabled): reads
-    // the bytes and runs apply() on them, no deferral
+    // the bytes into a pipe-owned buffer and runs apply() on them
     void read_sync(uint64_t pos, size_t size, const std::function<void(const uint8_t *, size_t)> & apply);
 
-    // drain any in-flight reads, join the worker, rethrow the first error;
-    // idempotent
+    // stop the worker after it has drained the claimed items, join it and
+    // rethrow the first error; idempotent
     void finish();
 
+    // like finish(), but never rethrows (for destructors)
+    void join();
+
     double t_read_ms()  const;  // worker file-read time
-    double t_apply_ms() const;  // consumer hash + tensor_set time
+    double t_apply_ms() const;  // caller hash + tensor_set time
 
 private:
     struct slot_t {
         uint64_t pos  = 0;
         size_t   size = 0;
-        bool     ready = false;
-        std::vector<uint8_t> buf;
+        uint8_t * dst = nullptr;
     };
 
     struct llama_file & f;
 
     bool on       = false;
     bool finished = false;
-    bool done     = false;  // no more items will be pushed
+    std::atomic<bool> done   {false}; // caller -> worker: no more items will be claimed
+    std::atomic<bool> failed {false}; // worker -> caller: a read failed, see eptr
 
-    std::vector<slot_t> slots;
-    std::vector<int>    free_slots;
-    std::deque<int>     fetch_q;   // slot indices the worker must fill
-    std::vector<uint8_t> temp;     // synchronous (disabled) path
+    // cursors, one writer each, see the class comment
+    std::atomic<uint64_t> tail{0};
+    std::atomic<uint64_t> head{0};
 
-    std::mutex mtx;
-    std::condition_variable cv_worker;  // worker: new item / done / error
-    std::condition_variable cv_slot;    // consumer: slot filled / error
-    std::condition_variable cv_free;    // worker: a slot was released
-    std::exception_ptr eptr;
-
+    slot_t slots[N_SLOTS];
+    std::exception_ptr eptr; // written by the worker, read once failed is set
     std::thread worker;
+    std::vector<uint8_t> temp; // pipe-owned buffer for the disabled path
 
-    size_t t_read_us  = 0;
-    size_t t_apply_us = 0;
+    size_t t_read_us  = 0; // worker only
+    size_t t_apply_us = 0; // caller only
 
     void finish_impl(bool propagate);
     void worker_loop();
-    void wait_slot(int slot);
-    void release(int slot);
 };

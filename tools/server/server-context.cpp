@@ -2932,21 +2932,28 @@ private:
         size_t written = 0;
         struct chunk_t { size_t off; size_t take; size_t avail; };
         std::vector<chunk_t> chunks;
-        for (size_t done = 0; done < size; ) {
+        if (size > 0) {
+            GGML_ASSERT(data != nullptr);
+        }
+        size_t done = 0;
+        for (; done < size; ) {
             const size_t take = std::min(chunk_size, size - done);
             const size_t off  = base_off + done;
+            GGML_ASSERT(take > 0 && take <= chunk_size);
             // a section growing past the old end of file keeps the missing
             // tail as zeros (new zeros are covered by the caller's trailing
             // grow resize, non-zeros are written)
             chunks.push_back({off, take, off < file_size ? std::min(take, file_size - off) : 0});
             done += take;
         }
+        GGML_ASSERT(done == size);
         size_t n_full = 0;
         while (n_full < chunks.size() && chunks[n_full].avail == chunks[n_full].take) {
             ++n_full;
         }
         size_t i0 = 0;
         if (n_full >= 2) {
+            GGML_ASSERT(file_size >= base_off + (n_full - 1) * chunk_size);
             std::unique_ptr<llama_file> rf;
             try {
                 rf = std::make_unique<llama_file>(path.c_str(), "rb");
@@ -2954,32 +2961,52 @@ private:
                 rf = nullptr; // fall back to the synchronous path
             }
             if (rf) {
+                struct pw_t {
+                    uint64_t seq;
+                    std::vector<uint8_t> old; // the worker's destination, freed once the chunk is processed
+                };
+                std::vector<pw_t> pw; // destroyed after the pipe: the join happens before the buffers are freed
                 llama_io_read_prefetch pipe(*rf, "LLAMA_SLOT_SAVE_PREFETCH");
                 if (pipe.enabled()) {
-                    int slot = pipe.push(chunks[0].off, chunks[0].take);
+                    pw_t p0;
+                    p0.old.resize(chunks[0].take);
+                    p0.seq = pipe.push(chunks[0].off, chunks[0].take, p0.old.data());
+                    pw.push_back(std::move(p0));
                     for (size_t i = 0; i < n_full; ++i) {
+                        pw_t & p = pw.front();
                         const chunk_t & c = chunks[i];
+                        GGML_ASSERT(c.avail == c.take);
                         const size_t d = c.off - base_off;
+                        GGML_ASSERT(d + c.take <= size);
                         // queue the next read before processing this chunk
-                        const int next = (i + 1 < n_full) ? pipe.push(chunks[i + 1].off, chunks[i + 1].take) : -1;
-                        pipe.consume(slot, [&](const uint8_t * old, size_t n) {
-                            if (memcmp(old, data + d, n) != 0) {
+                        if (i + 1 < n_full) {
+                            GGML_ASSERT(chunks[i + 1].off == c.off + c.take);
+                            pw_t np;
+                            np.old.resize(chunks[i + 1].take);
+                            np.seq = pipe.push(chunks[i + 1].off, chunks[i + 1].take, np.old.data());
+                            pw.push_back(std::move(np));
+                        }
+                        pipe.consume(p.seq, [&]() {
+                            const size_t n = p.old.size();
+                            if (memcmp(p.old.data(), data + d, n) != 0) {
                                 if (!f.seek(c.off) || !f.write_all(data + d, n)) {
                                     throw std::runtime_error("failed to write the new data");
                                 }
                                 written += n;
                             }
                         });
-                        slot = next;
+                        pw.erase(pw.begin());
                     }
                     pipe.finish(); // drain, join, rethrow the first error
                     i0 = n_full;
+                    GGML_ASSERT(i0 == n_full);
                 }
             }
         }
         std::vector<uint8_t> old;
         for (size_t i = i0; i < chunks.size(); ++i) {
             const chunk_t & c = chunks[i];
+            GGML_ASSERT(c.avail <= c.take);
             old.assign(c.take, 0);
             if (c.avail > 0) {
                 if (!f.seek(c.off) || !f.read_full(old.data(), c.avail)) {
@@ -3259,6 +3286,8 @@ private:
                 (version == 2) ? seq_diff_hash_state::algo_t::FNV1A
                                : seq_diff_hash_state::algo_t::XXH3;
             hstate.init(algo);
+            GGML_ASSERT(record_size > 0 && count <= n_max);
+            GGML_ASSERT(offset + section_size <= file_size);
             {
                 // the record reads overlap with the per-record hash +
                 // deserialize: the worker reads record i+1 while the main
@@ -3275,18 +3304,23 @@ private:
                     }
                 }
                 if (rf) {
+                    struct pending_t {
+                        uint32_t s;
+                        uint64_t seq;
+                        std::vector<uint8_t> buf; // the worker's destination, freed once the item is consumed
+                    };
+                    std::vector<pending_t> pending; // destroyed after the pipe: the join happens before the buffers are freed
                     llama_io_read_prefetch pipe(*rf);
                     if (pipe.enabled()) {
-                        struct pending_t { uint32_t s; int slot; };
-                        std::vector<pending_t> pending;
                         bool ok = true;
-                        auto process = [&](const pending_t & p, const uint8_t * buf, size_t n) {
+                        auto process = [&](const pending_t & p) {
+                            GGML_ASSERT(p.buf.size() == record_size);
                             hstate.update(&p.s, sizeof(p.s));
-                            hstate.update(buf, n);
+                            hstate.update(p.buf.data(), p.buf.size());
                             auto ckpt = std::make_shared<common_prompt_checkpoint>();
                             auto & cur = *ckpt;
                             cur.id_task = -1; // not created by a task - marks a checkpoint restored from a slot file
-                            if (!ckpt_deserialize_record(buf, n, cur) || cur.data_tgt.empty()) {
+                            if (!ckpt_deserialize_record(p.buf.data(), p.buf.size(), cur) || cur.data_tgt.empty()) {
                                 // a saved checkpoint always holds a target state - an empty blob would roll back without restoring anything
                                 ok = false;
                             } else {
@@ -3296,17 +3330,22 @@ private:
                         try {
                             for (uint32_t i = 0; i < count; ++i) {
                                 const uint32_t s = idx[i];
+                                GGML_ASSERT(pending.size() <= llama_io_read_prefetch::N_SLOTS);
                                 if (pending.size() == llama_io_read_prefetch::N_SLOTS) {
-                                    const pending_t p = pending.front();
+                                    pending_t & p = pending.front();
+                                    pipe.consume(p.seq, [&]() { process(p); });
                                     pending.erase(pending.begin());
-                                    pipe.consume(p.slot, [&](const uint8_t * buf, size_t n) { process(p, buf, n); });
                                 }
-                                pending.push_back({s, pipe.push(slot_off + (size_t) s * record_size, record_size)});
+                                pending_t np;
+                                np.s   = s;
+                                np.buf.resize(record_size);
+                                np.seq = pipe.push(slot_off + (size_t) s * record_size, record_size, np.buf.data());
+                                pending.push_back(std::move(np));
                             }
                             while (!pending.empty()) {
-                                const pending_t p = pending.front();
+                                pending_t & p = pending.front();
+                                pipe.consume(p.seq, [&]() { process(p); });
                                 pending.erase(pending.begin());
-                                pipe.consume(p.slot, [&](const uint8_t * buf, size_t n) { process(p, buf, n); });
                             }
                         } catch (const std::exception &) {
                             ok = false;
