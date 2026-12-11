@@ -5441,9 +5441,10 @@ bool llama_context::state_seq_save_file_diff(
                             std::vector<uint8_t> tb((size_t) t * 20);
                             if (fread(tb.data(), 1, tb.size(), fp) == tb.size()) {
                                 for (uint32_t i = 0; i < t; ++i) {
+                                    // data() is uint64_t *: use element offsets (1 = +8 B, 2 = +16 B)
                                     memcpy(old_table[i].data(),     tb.data() + i * 20, 8);
-                                    memcpy(old_table[i].data() + 8, tb.data() + i * 20 + 8, 8);
-                                    memcpy(old_table[i].data() + 16, tb.data() + i * 20 + 16, 4);
+                                    memcpy(old_table[i].data() + 1, tb.data() + i * 20 + 8, 8);
+                                    memcpy(old_table[i].data() + 2, tb.data() + i * 20 + 16, 4);
                                 }
                             } else {
                                 old_table.clear();
