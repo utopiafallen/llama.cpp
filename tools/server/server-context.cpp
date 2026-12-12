@@ -3612,28 +3612,22 @@ private:
                     std::array<uint32_t, llama_io_read_prefetch::N_SLOTS> recs;
                     llama_io_read_prefetch pipe(*rf);
                     if (pipe.enabled()) {
+                        for (auto & b : bufs) {
+                            b.resize(record_size);
+                        }
                         uint64_t pending_read_hnd = 0;
                         bool ok = true;
                         auto process = [&](uint64_t hnd) {
                             const uint32_t s = recs[hnd % recs.size()];
-                            std::vector<uint8_t> & ring = bufs[hnd % bufs.size()];
-                            pipe.consume(hnd, [&]() {
-                                if (!check_rec(ring.data(), s)) {
-                                    ok = false;
-                                }
-                            });
-                            if (!ok) {
+                            const uint8_t * buf = bufs[hnd % bufs.size()].data();
+                            if (!check_rec(buf, s)) {
+                                ok = false;
                                 return;
                             }
-                            // move the record out of the ring: the slot is
-                            // re-allocated on its next push
-                            std::vector<uint8_t> rec;
-                            rec.swap(ring);
                             auto ckpt = std::make_shared<common_prompt_checkpoint>();
                             auto & cur = *ckpt;
                             cur.id_task = -1; // not created by a task - marks a checkpoint restored from a slot file
-                            const bool deser_ok = ckpt_deserialize_record(rec.data(), rec.size(), cur);
-                            if (!deser_ok || cur.data_tgt.empty()) {
+                            if (!ckpt_deserialize_record(buf, record_size, cur) || cur.data_tgt.empty()) {
                                 // a saved checkpoint always holds a target state - an empty blob would roll back without restoring anything
                                 ok = false;
                             } else {
@@ -3651,12 +3645,7 @@ private:
                                 }
                                 const uint64_t hnd = pipe.next_handle();
                                 recs[hnd % recs.size()] = s;
-                                // a consumed-owned slot is empty until its next push
-                                std::vector<uint8_t> & ring = bufs[hnd % bufs.size()];
-                                if (ring.size() < record_size) {
-                                    ring.resize(record_size);
-                                }
-                                pipe.push(slot_off + (size_t) s * record_size, record_size, ring.data());
+                                pipe.push(slot_off + (size_t) s * record_size, record_size, bufs[hnd % bufs.size()].data());
                             }
                             while (pending_read_hnd < pipe.next_handle()) {
                                 pipe.consume(pending_read_hnd, [&]() { process(pending_read_hnd); });
@@ -3685,8 +3674,6 @@ private:
                         SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
                         return 0;
                     }
-                    // the buffer was moved from on the previous iteration
-                    rec.resize(record_size);
                     if (!ifs.read((char *) rec.data(), (std::streamsize) record_size)) {
                         SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
                         return 0;
