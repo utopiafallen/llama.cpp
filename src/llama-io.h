@@ -165,16 +165,14 @@ public:
     // returns the work handle
     uint64_t push(uint64_t pos, size_t size, void * dst);
 
+    uint64_t next_handle() const { return tail; }
+
     // spin until the claimed read has landed in the caller buffer
     void wait_ready(uint64_t handle);
 
     // wait for the item, run apply() (e.g. hash update + tensor_set) and
     // time it; items are consumed in push order
     void consume(uint64_t handle, const std::function<void()> & apply);
-
-    // read `size` bytes at `pos` into the caller's `dst`; blocks until the
-    // bytes are there (used for the small header fields)
-    void read(void * dst, uint64_t pos, size_t size);
 
     // synchronous read + apply for the small header fields: bypasses the
     // ring; when the pipeline is on, waits until the worker has no in-flight
@@ -202,13 +200,12 @@ private:
     struct llama_file & f;
 
     bool on       = false;
-    bool finished = false;
-    std::atomic<bool> done   {false}; // caller -> worker: no more items will be claimed
-    std::atomic<bool> failed {false}; // worker -> caller: a read failed, see eptr
+    std::atomic_bool done = false; // caller -> worker: no more items will be claimed
+    std::atomic_bool failed = false; // worker -> caller: a read failed, see eptr
 
     // cursors, one writer each, see the class comment
-    std::atomic<uint64_t> tail{0};
-    std::atomic<uint64_t> head{0};
+    std::atomic_uint64_t tail = 0;
+    std::atomic_uint64_t head = 0;
 
     slot_t slots[N_SLOTS];
     std::exception_ptr eptr; // written by the worker, read once failed is set
