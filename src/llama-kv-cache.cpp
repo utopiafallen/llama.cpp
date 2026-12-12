@@ -2544,7 +2544,7 @@ struct llama_io_read_v5view : public llama_io_read_i {
     uint64_t field_off = 0;
     uint64_t field_rem = 0;
 
-    static constexpr size_t CHUNK = 16 * 1024 * 1024;
+    static constexpr size_t CHUNK = 16 * 1024 * 1024; // 16MB
 
     // prefetch pipeline: the worker reads file chunks into caller buffers
     // up to N_SLOTS-1 chunks ahead; before claiming a new chunk the oldest
@@ -2554,15 +2554,11 @@ struct llama_io_read_v5view : public llama_io_read_i {
     // data read (v8 hoisted the per-layer headers into it), so the hash
     // stays in stream order without deferral and the data phase is a pure
     // chunk stream with no mid-stream reads
-    llama_io_read_prefetch pipe;
-    struct pending_t {
-        uint64_t      seq;
-        ggml_tensor * tensor;
-        size_t        offset;
-        size_t        size;
-        std::vector<uint8_t> buf; // the worker's destination, freed once the item is consumed
-    };
-    std::deque<pending_t> pending;
+    llama_io_read_prefetch                                            pipe;
+    uint64_t                                                          pending_read_hnd = 0;
+    std::array<std::vector<uint8_t>, llama_io_read_prefetch::N_SLOTS> pending_bufs;
+    std::array<uint64_t, llama_io_read_prefetch::N_SLOTS>             pending_takes;
+    std::array<uint64_t, llama_io_read_prefetch::N_SLOTS>             pending_offsets;
 
     llama_io_read_v5view(
             struct llama_file & f_,
@@ -2576,17 +2572,12 @@ struct llama_io_read_v5view : public llama_io_read_i {
         : f(f_), C(C_), meta_size(meta_size_), data_base(data_base_), v_trans(v_trans_),
           layers(layers_), ranges(ranges_), hash(hash_), pipe(f_) {
         field_rem = desc_size();
+        for (auto & buf : pending_bufs) {
+            buf.resize(CHUNK);
+        }
     }
 
     ~llama_io_read_v5view() {
-        // apply the tensor reads the state machine left pending; a failed
-        // load clears the restored cells afterwards, so swallow errors. The
-        // pipe's own destructor joins the worker without rethrowing (a worker
-        // error already surfaced through the consume path)
-        try {
-            flush_pending();
-        } catch (...) {
-        }
         // wait for the worker before the pending item buffers are destroyed
         // below: a failure mid-flush can leave the worker reading into them
         pipe.join();
@@ -2733,29 +2724,6 @@ struct llama_io_read_v5view : public llama_io_read_i {
         }
     }
 
-    // wait for the oldest pending chunk and apply it (hash update +
-    // tensor_set)
-    void apply_oldest() {
-        pending_t & p = pending.front();
-        GGML_ASSERT(p.tensor != nullptr);
-        GGML_ASSERT(p.offset + p.size <= (size_t) ggml_nelements(p.tensor) * ggml_type_size(p.tensor->type));
-        pipe.consume(p.seq, [&]() {
-            if (hash) {
-                hash->update(p.buf.data(), p.buf.size());
-            }
-            ggml_backend_tensor_set(p.tensor, p.buf.data(), p.offset, p.buf.size());
-        });
-        pending.pop_front();
-    }
-
-    // apply all deferred tensor reads in stream order; the caller's hash
-    // stays single-threaded and in canonical file order
-    void flush_pending() {
-        while (!pending.empty()) {
-            apply_oldest();
-        }
-    }
-
     void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
         GGML_ASSERT(ph == ph_t::K || ph == ph_t::V);
         GGML_ASSERT(tensor != nullptr);
@@ -2774,9 +2742,7 @@ struct llama_io_read_v5view : public llama_io_read_i {
             throw std::runtime_error("seq load v5: unexpected tensor read");
         }
         // walk the source ranges and enqueue the row-aligned file chunks
-        // (capped at CHUNK) for the worker; the hash update and tensor_set
-        // of each chunk are deferred to flush_pending, so the worker's read
-        // of the following data overlaps the main thread's set of this one
+        // (capped at CHUNK) for the worker
         uint32_t ci   = range_idx;
         uint32_t cell = cur_cell;
         const uint64_t row = (ph == ph_t::K) ? layers[L].k_row
@@ -2804,16 +2770,23 @@ struct llama_io_read_v5view : public llama_io_read_i {
                 // pending chunk before claiming the next (the first
                 // N_SLOTS-1 claims of a load go out back to back, giving
                 // the worker a full runway before the main thread applies)
-                while (pending.size() >= llama_io_read_prefetch::N_SLOTS - 1) {
-                    apply_oldest();
+                if (pipe.next_handle() - pending_read_hnd == pipe.N_SLOTS - 1) {
+                    const uint64_t pending_take = pending_takes[pending_read_hnd % pending_takes.size()];
+                    const uint64_t  pending_offset = pending_offsets[pending_read_hnd % pending_offsets.size()];
+                    const uint8_t * pending_buf  = pending_bufs[pending_read_hnd % pending_bufs.size()].data();
+
+                    pipe.consume(pending_read_hnd, [&]() {
+                        if (hash) {
+                            hash->update(pending_buf, pending_take);
+                        }
+                        ggml_backend_tensor_set(tensor, pending_buf, pending_offset, pending_take);
+                    });
+                    ++pending_read_hnd;
                 }
-                pending_t p;
-                p.tensor = tensor;
-                p.offset = offset + done;
-                p.size   = take;
-                p.buf.resize(take);
-                p.seq    = pipe.push(pos, take, p.buf.data());
-                pending.push_back(std::move(p));
+                const uint64_t new_pending_read = pipe.next_handle();
+                pipe.push(pos, take, pending_bufs[new_pending_read % pending_bufs.size()].data());
+                pending_offsets[new_pending_read % pending_offsets.size()] = offset + done;
+                pending_takes[new_pending_read % pending_takes.size()] = take;
             } else {
                 // the pipeline is disabled: the read is synchronous and there
                 // is no worker to overlap, so apply the set right away
@@ -2836,6 +2809,20 @@ struct llama_io_read_v5view : public llama_io_read_i {
                 }
             }
         }
+        while (pending_read_hnd < pipe.next_handle()) {
+            const uint64_t  pending_take   = pending_takes[pending_read_hnd % pending_takes.size()];
+            const uint64_t  pending_offset = pending_offsets[pending_read_hnd % pending_offsets.size()];
+            const uint8_t * pending_buf    = pending_bufs[pending_read_hnd % pending_bufs.size()].data();
+
+            pipe.consume(pending_read_hnd, [&]() {
+                if (hash) {
+                    hash->update(pending_buf, pending_take);
+                }
+                ggml_backend_tensor_set(tensor, pending_buf, pending_offset, pending_take);
+            });
+            ++pending_read_hnd;
+        }
+
         GGML_ASSERT(rem == 0 && done == size);
         range_idx = ci;
         cur_cell  = cell;
@@ -2979,9 +2966,6 @@ uint32_t llama_kv_cache::state_load_v5(
                 state_clear(dest_seq_id, strm, sinfo);
                 return 0;
             }
-            // apply the last deferred tensor reads; a failure here is a
-            // restore failure (the catch clears the restored cells)
-            view.flush_pending();
         } catch (const std::exception &) {
             state_clear(dest_seq_id, strm, sinfo);
             return 0;
