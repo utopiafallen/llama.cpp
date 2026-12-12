@@ -684,19 +684,21 @@ def test_slot_restore_preserves_context_checkpoints(swa_server, filename):
     assert res.body["timings"]["prompt_n"] == n_live
 
 
-# checkpoint appendix (v2/v3, fixed layout): magic(4) version(4) n_max(4)
+# checkpoint appendix (v2/v3/v4, fixed layout): magic(4) version(4) n_max(4)
 # record_size(8) count(4) section_hash(8), then the n_max * u32 index table,
+# then (v4) the n_max * ceil(record_size / 16 MiB) * u64 chunk hash table,
 # then n_max records of record_size each; a record holds n_tokens(8)
 # pos_min(4) pos_max(4) and three blobs (target, draft, speculative), each size(8) + data
 def parse_ckpt_appendix(data):
     off = data.find(struct.pack("<I", 0x504b4353))
     assert off > 0
     version, n_max, record_size, count, section_hash = struct.unpack_from("<IIQIQ", data, off + 4)
-    assert version in (2, 3)
+    assert version in (2, 3, 4)
     assert 0 < count <= n_max and record_size > 0
     idx_off = off + 32
     slots = struct.unpack_from(f"<{n_max}I", data, idx_off)
-    slot_off = idx_off + n_max * 4
+    n_chunks = (record_size + 16 * 1024 * 1024 - 1) // (16 * 1024 * 1024)
+    slot_off = idx_off + n_max * 4 + (n_max * n_chunks * 8 if version == 4 else 0)
     ckpts = []
     for s in slots[:count]:
         start = slot_off + s * record_size
