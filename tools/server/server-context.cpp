@@ -3304,23 +3304,28 @@ private:
                     }
                 }
                 if (rf) {
-                    struct pending_t {
-                        uint32_t s;
-                        uint64_t seq;
-                        std::vector<uint8_t> buf; // the worker's destination, freed once the item is consumed
-                    };
-                    std::vector<pending_t> pending; // destroyed after the pipe: the join happens before the buffers are freed
+                    // all records are record_size, so the ring buffers are
+                    // allocated once and rotated by handle instead of being
+                    // resized per record; destroyed after the pipe: the
+                    // join happens before the buffers are freed
+                    std::array<std::vector<uint8_t>, llama_io_read_prefetch::N_SLOTS> bufs;
+                    std::array<uint32_t, llama_io_read_prefetch::N_SLOTS> recs;
                     llama_io_read_prefetch pipe(*rf);
                     if (pipe.enabled()) {
+                        for (auto & b : bufs) {
+                            b.resize(record_size);
+                        }
+                        uint64_t pending_read_hnd = 0;
                         bool ok = true;
-                        auto process = [&](const pending_t & p) {
-                            GGML_ASSERT(p.buf.size() == record_size);
-                            hstate.update(&p.s, sizeof(p.s));
-                            hstate.update(p.buf.data(), p.buf.size());
+                        auto process = [&](uint64_t hnd) {
+                            const uint32_t s = recs[hnd % recs.size()];
+                            const uint8_t * buf = bufs[hnd % bufs.size()].data();
+                            hstate.update(&s, sizeof(s));
+                            hstate.update(buf, record_size);
                             auto ckpt = std::make_shared<common_prompt_checkpoint>();
                             auto & cur = *ckpt;
                             cur.id_task = -1; // not created by a task - marks a checkpoint restored from a slot file
-                            if (!ckpt_deserialize_record(p.buf.data(), p.buf.size(), cur) || cur.data_tgt.empty()) {
+                            if (!ckpt_deserialize_record(buf, record_size, cur) || cur.data_tgt.empty()) {
                                 // a saved checkpoint always holds a target state - an empty blob would roll back without restoring anything
                                 ok = false;
                             } else {
@@ -3330,22 +3335,19 @@ private:
                         try {
                             for (uint32_t i = 0; i < count; ++i) {
                                 const uint32_t s = idx[i];
-                                GGML_ASSERT(pending.size() <= llama_io_read_prefetch::N_SLOTS);
-                                if (pending.size() == llama_io_read_prefetch::N_SLOTS) {
-                                    pending_t & p = pending.front();
-                                    pipe.consume(p.seq, [&]() { process(p); });
-                                    pending.erase(pending.begin());
+                                // keep the worker N_SLOTS-1 records ahead: apply
+                                // the oldest pending record before claiming the next
+                                while (pipe.next_handle() - pending_read_hnd >= llama_io_read_prefetch::N_SLOTS - 1) {
+                                    pipe.consume(pending_read_hnd, [&]() { process(pending_read_hnd); });
+                                    ++pending_read_hnd;
                                 }
-                                pending_t np;
-                                np.s   = s;
-                                np.buf.resize(record_size);
-                                np.seq = pipe.push(slot_off + (size_t) s * record_size, record_size, np.buf.data());
-                                pending.push_back(std::move(np));
+                                const uint64_t hnd = pipe.next_handle();
+                                recs[hnd % recs.size()] = s;
+                                pipe.push(slot_off + (size_t) s * record_size, record_size, bufs[hnd % bufs.size()].data());
                             }
-                            while (!pending.empty()) {
-                                pending_t & p = pending.front();
-                                pipe.consume(p.seq, [&]() { process(p); });
-                                pending.erase(pending.begin());
+                            while (pending_read_hnd < pipe.next_handle()) {
+                                pipe.consume(pending_read_hnd, [&]() { process(pending_read_hnd); });
+                                ++pending_read_hnd;
                             }
                         } catch (const std::exception &) {
                             ok = false;

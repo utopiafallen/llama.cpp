@@ -1580,30 +1580,18 @@ struct llama_io_read_recr_v5 : public llama_io_read_i {
     // the oldest pending read is applied before the next claim. The header
     // field reads (cell count, meta, the hoisted section headers) all
     // precede the data, so the hash stays in stream order without deferral
-    llama_io_read_prefetch pipe;
-    struct pending_t {
-        uint64_t      seq;
-        ggml_tensor * tensor;
-        size_t        offset;
-        size_t        size;
-        std::vector<uint8_t> buf; // the worker's destination, freed once the item is consumed
-    };
-    std::deque<pending_t> pending;
+    llama_io_read_prefetch                                            pipe;
+    uint64_t                                                          pending_read_hnd = 0;
+    std::array<std::vector<uint8_t>, llama_io_read_prefetch::N_SLOTS> pending_bufs;
+    std::array<size_t, llama_io_read_prefetch::N_SLOTS>               pending_offsets;
+    std::array<size_t, llama_io_read_prefetch::N_SLOTS>               pending_sizes;
 
     llama_io_read_recr_v5(struct llama_file * file, seq_diff_hash_state * h, uint64_t base_)
         : f(file), hash(h), base(base_), pipe(*file) {}
 
     ~llama_io_read_recr_v5() {
-        // apply the tensor reads the state machine left pending; a failed
-        // load clears the restored cells afterwards, so swallow errors. The
-        // pipe's own destructor joins the worker without rethrowing (a worker
-        // error already surfaced through the consume path)
-        try {
-            flush_pending();
-        } catch (...) {
-        }
         // wait for the worker before the pending item buffers are destroyed
-        // below: a failure mid-flush can leave the worker reading into them
+        // below: a failure mid-read can leave the worker reading into them
         pipe.join();
     }
 
@@ -1631,16 +1619,20 @@ struct llama_io_read_recr_v5 : public llama_io_read_i {
             // pending read before claiming the next (the first N_SLOTS-1
             // claims of a load go out back to back, giving the worker a
             // full runway before the main thread applies)
-            while (pending.size() >= llama_io_read_prefetch::N_SLOTS - 1) {
-                apply_oldest();
+            while (pipe.next_handle() - pending_read_hnd >= llama_io_read_prefetch::N_SLOTS - 1) {
+                apply_oldest(tensor);
             }
-            pending_t p;
-            p.tensor = tensor;
-            p.offset = offset;
-            p.size   = size;
-            p.buf.resize(size);
-            p.seq    = pipe.push(base + size_read, size, p.buf.data());
-            pending.push_back(std::move(p));
+            const uint64_t hnd = pipe.next_handle();
+            // grow the slot only when the item exceeds its current capacity:
+            // a slot is reused only after its previous item was consumed, so
+            // the buffer is amortized instead of allocated per item
+            std::vector<uint8_t> & buf = pending_bufs[hnd % pending_bufs.size()];
+            if (buf.size() < size) {
+                buf.resize(size);
+            }
+            pipe.push(base + size_read, size, buf.data());
+            pending_offsets[hnd % pending_offsets.size()] = offset;
+            pending_sizes[hnd % pending_sizes.size()] = size;
         } else {
             // the pipeline is disabled: the read is synchronous and there is
             // no worker to overlap, so apply the set right away
@@ -1652,30 +1644,29 @@ struct llama_io_read_recr_v5 : public llama_io_read_i {
                 ggml_backend_tensor_set(tensor, buf, offset, n);
             });
         }
+        while (pending_read_hnd < pipe.next_handle()) {
+            apply_oldest(tensor);
+        }
         size_read += size;
     }
 
     // wait for the oldest pending read and apply it (hash update +
-    // tensor_set)
-    void apply_oldest() {
-        pending_t & p = pending.front();
-        GGML_ASSERT(p.tensor != nullptr);
-        GGML_ASSERT(p.offset + p.size <= (size_t) ggml_nelements(p.tensor) * ggml_type_size(p.tensor->type));
-        pipe.consume(p.seq, [&]() {
+    // tensor_set); the item was pushed from read_tensor(tensor, ...), so
+    // the destination tensor is the one of the current call
+    void apply_oldest(ggml_tensor * tensor) {
+        const uint64_t s = pending_read_hnd % pending_bufs.size();
+        const uint8_t * buf = pending_bufs[s].data();
+        const size_t take   = pending_sizes[s];
+        const size_t off    = pending_offsets[s];
+        GGML_ASSERT(tensor != nullptr);
+        GGML_ASSERT(off + take <= (size_t) ggml_nelements(tensor) * ggml_type_size(tensor->type));
+        pipe.consume(pending_read_hnd, [&]() {
             if (hash) {
-                hash->update(p.buf.data(), p.buf.size());
+                hash->update(buf, take);
             }
-            ggml_backend_tensor_set(p.tensor, p.buf.data(), p.offset, p.buf.size());
+            ggml_backend_tensor_set(tensor, buf, off, take);
         });
-        pending.pop_front();
-    }
-
-    // apply all deferred tensor reads in stream order; the caller's hash
-    // stays single-threaded and in canonical stream order
-    void flush_pending() {
-        while (!pending.empty()) {
-            apply_oldest();
-        }
+        ++pending_read_hnd;
     }
 
     size_t n_bytes() override {
@@ -1713,11 +1704,6 @@ uint32_t llama_memory_recurrent::state_load_v5(
     bool res = meta_read;
     try {
         res = res && state_read_data(view, cell_count);
-        if (res) {
-            // apply the last deferred tensor reads; a failure here is a
-            // restore failure (the catch below handles it)
-            view.flush_pending();
-        }
     } catch (...) {
         res = false;
     }
