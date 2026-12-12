@@ -2868,17 +2868,51 @@ private:
     // they cannot be recreated from the final state alone (a recurrent state cannot be rewound)
     static constexpr uint32_t SLOT_CKPT_MAGIC   = 0x504b4353; // "SCKP"
     // v2: fixed layout, FNV-1a section hash. v3: fixed layout, XXH3 hash
-    // (SIMD/parallel SOTA); the load accepts both, so older v2 files keep
-    // loading after the bump
-    static constexpr uint32_t SLOT_CKPT_VERSION = 3;
+    // (SIMD/parallel SOTA). v4: adds the per-chunk hash table (below). the
+    // load accepts all versions, so older files keep loading after the bump
+    static constexpr uint32_t SLOT_CKPT_VERSION = 4;
+    // 16 MiB chunking, same as the KV diff section: the per-chunk hashes live
+    // in the header table, so a re-save skips unchanged chunks without
+    // reading any of the old content
+    static constexpr size_t SLOT_CKPT_CHUNK_SIZE = 16 * 1024 * 1024;
 
-    // v2/v3 checkpoint section: fixed layout, written differentially against the
-    // previous file so that an unchanged checkpoint is not rewritten.
+    // v4 checkpoint section: fixed layout, written differentially against the
+    // previous file so that an unchanged chunk is not rewritten.
     //   header (SLOT_CKPT_HDR_SIZE): magic u32, version u32, n_max u32,
     //     record_size u64 (slot stride), count u32, section_hash u64
     //   index table: n_max * u32, entry i (i < count) = slot of the i-th live checkpoint
+    //   chunk table: n_max * ceil(record_size / SLOT_CKPT_CHUNK_SIZE) * u64,
+    //     the XXH3 hash of every chunk of every slot, slot order (0 = no data)
     //   slot region: n_max slots of record_size bytes each
+    // v2/v3 have the same layout without the chunk table
     static constexpr size_t SLOT_CKPT_HDR_SIZE  = 32;
+
+    // the number of 16 MiB chunks a record occupies (the last may be short)
+    static size_t ckpt_n_chunks(uint64_t record_size) {
+        return (record_size + SLOT_CKPT_CHUNK_SIZE - 1) / SLOT_CKPT_CHUNK_SIZE;
+    }
+    // the XXH3 of one record chunk (a chunk table entry)
+    static uint64_t ckpt_chunk_hash(const uint8_t * p, size_t n) {
+        seq_diff_hash_state h;
+        h.init(seq_diff_hash_state::algo_t::XXH3);
+        h.update(p, n);
+        return h.final();
+    }
+    // the restore rejected the section on an integrity check: zero the header
+    // magic so the next save cannot trust the previous section's chunk table -
+    // a damaged chunk hashes like its table entry says it should, so the diff
+    // would skip it and the damage would persist. the next save rewrites the
+    // whole section and heals the file. a read-only file is left as is: the
+    // damage is still caught at the next restore
+    static void ckpt_poison_header(const std::string & filepath, size_t offset) {
+        try {
+            auto fw = slot_save_file::open_rw(filepath);
+            const uint32_t zero = 0;
+            if (fw->seek(offset) && !fw->write_all(&zero, sizeof(zero))) {
+                throw std::runtime_error("failed to write");
+            }
+        } catch (const std::exception &) {}
+    }
 
     // serialize one checkpoint into a zero-padded record of record_size bytes
     static void ckpt_serialize_record(const common_prompt_checkpoint & ckpt, size_t record_size, std::vector<uint8_t> & out) {
@@ -3061,25 +3095,60 @@ private:
     size_t ckpt_record_size(const server_slot & slot) const {
         const size_t len_tgt_probe = llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         const size_t len_dft_probe = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : 0;
+        // the partial state (SWA KV / recurrent) is a subset of the full state:
+        // a probe that exceeds it is a sizing bug and would balloon the record -
+        // and the preallocated slot region - to an absurd size, so fail here,
+        // before the file is opened or resized
+        const size_t len_tgt_full = llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const size_t len_dft_full = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        GGML_ASSERT(len_tgt_probe <= len_tgt_full);
+        GGML_ASSERT(len_dft_probe <= len_dft_full);
         std::vector<uint8_t> data_spec_probe;
         common_speculative_get_state(spec.get(), slot.id, data_spec_probe);
         size_t rs = 40 + len_tgt_probe + len_dft_probe + data_spec_probe.size();
+        // a record stores the partial state, a subset of the full state
+        GGML_ASSERT(rs <= 40 + len_tgt_full + len_dft_full + data_spec_probe.size());
+        size_t max_ckpt = 0;
         for (const auto & ckpt : slot.prompt.checkpoints) {
             const auto & cur = *ckpt;
-            rs = std::max(rs, (size_t) 40 + cur.data_tgt.size() + cur.data_dft.size() + cur.data_spec.size());
+            const size_t tot = (size_t) 40 + cur.data_tgt.size() + cur.data_dft.size() + cur.data_spec.size();
+            max_ckpt = std::max(max_ckpt, tot);
+            rs = std::max(rs, tot);
+            SLT_INF(slot, "ckpt record: n_tokens=%" PRId64 " tgt=%zu dft=%zu spec=%zu tot=%zu\n",
+                    cur.n_tokens, cur.data_tgt.size(), cur.data_dft.size(), cur.data_spec.size(), tot);
         }
+        SLT_INF(slot, "ckpt_record_size: tgt_partial=%zu tgt_full=%zu dft_partial=%zu dft_full=%zu spec=%zu max_ckpt=%zu record=%zu\n",
+                len_tgt_probe, len_tgt_full, len_dft_probe, len_dft_full, data_spec_probe.size(), max_ckpt, rs);
         return rs;
     }
 
-    // write the checkpoint section (v2, fixed layout) at kv_base; false on I/O error
+    // write the checkpoint section (v4, fixed layout) at kv_base; false on I/O error
     bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, size_t kv_base, size_t record_size, size_t & n_written) const {
         n_written = 0;
 
         const int n_max = params_base.n_ctx_checkpoints;
+        const size_t n_chunks  = ckpt_n_chunks(record_size);
         const size_t idx_size  = (size_t) n_max * sizeof(uint32_t);
-        const size_t ckpt_size = SLOT_CKPT_HDR_SIZE + idx_size + (size_t) n_max * record_size;
+        const size_t tbl_size  = (size_t) n_max * n_chunks * sizeof(uint64_t);
+        const size_t ckpt_size = SLOT_CKPT_HDR_SIZE + idx_size + tbl_size + (size_t) n_max * record_size;
         const size_t idx_off   = kv_base + SLOT_CKPT_HDR_SIZE;
-        const size_t slot_off  = idx_off + idx_size;
+        const size_t tbl_off   = idx_off + idx_size;
+        const size_t slot_off  = tbl_off + tbl_size;
+
+        // sanity of the section geometry: the record holds the 40-byte record
+        // header plus every live checkpoint, and the slot region holds all of
+        // them. a violation means a bad record size or slot count - fail before
+        // opening and resizing the file, not after
+        const size_t count_all = slot.prompt.checkpoints.size();
+        GGML_ASSERT(record_size >= 40);
+        GGML_ASSERT(n_chunks >= 1);
+        GGML_ASSERT(count_all <= (size_t) n_max);
+        GGML_ASSERT((size_t) n_max * record_size <= SIZE_MAX / 2);
+        GGML_ASSERT((size_t) n_max * n_chunks * sizeof(uint64_t) <= SIZE_MAX / 2);
+        for (const auto & ckpt : slot.prompt.checkpoints) {
+            const auto & cur = *ckpt;
+            GGML_ASSERT(40 + cur.data_tgt.size() + cur.data_dft.size() + cur.data_spec.size() <= record_size);
+        }
 
         std::unique_ptr<slot_save_file> file;
         try {
@@ -3090,8 +3159,11 @@ private:
         }
 
         try {
+            // the previous section must fit in the old file to be diffed:
+            // the resize below may grow the file
+            const size_t old_file_size = file->size();
             // grow only: leave the draft appendix past the section untouched
-            const size_t file_size = std::max(file->size(), kv_base + ckpt_size);
+            const size_t file_size = std::max(old_file_size, kv_base + ckpt_size);
             if (!file->resize(file_size)) {
                 SLT_WRN(slot, "failed to resize '%s' for the context checkpoint appendix\n", filepath.c_str());
                 return false;
@@ -3110,6 +3182,11 @@ private:
                 }
             }
             std::vector<int> slots(count, -1);
+            // the previous section's per-chunk hash table: when present, the
+            // diff rewrites only the chunks whose hash changed - the old
+            // content is never read
+            bool diff = false;
+            std::vector<uint64_t> old_tbl;
             {
                 std::vector<bool> used((size_t) n_max, false);
                 // the previous section's n_tokens -> slot mapping (empty when absent)
@@ -3124,10 +3201,12 @@ private:
                             && file->read_full(&record_size_old,  sizeof(record_size_old))
                             && file->read_full(&count_old,        sizeof(count_old))
                             && file->read_full(&section_hash_old, sizeof(section_hash_old))
-                            && magic == SLOT_CKPT_MAGIC && (version == 2 || version == 3)
+                            && magic == SLOT_CKPT_MAGIC && (version == 2 || version == 3 || version == 4)
                             && count_old <= n_max_old && record_size_old > 0) {
+                        const size_t n_chunks_old = ckpt_n_chunks(record_size_old);
+                        const size_t tbl_size_old = (version == 4) ? (size_t) n_max_old * n_chunks_old * sizeof(uint64_t) : 0;
                         const size_t idx_off_old  = kv_base + SLOT_CKPT_HDR_SIZE;
-                        const size_t slot_off_old = idx_off_old + (size_t) n_max_old * sizeof(uint32_t);
+                        const size_t slot_off_old = idx_off_old + (size_t) n_max_old * sizeof(uint32_t) + tbl_size_old;
                         std::vector<uint32_t> idx_old((size_t) n_max_old, 0);
                         if (file->seek(idx_off_old) && file->read_full(idx_old.data(), idx_old.size() * sizeof(uint32_t))) {
                             for (uint32_t i = 0; i < count_old; ++i) {
@@ -3140,6 +3219,18 @@ private:
                                 if (file->seek(rec_off_old) && file->read_full(&nt, sizeof(nt))) {
                                     old_slot_of[nt] = (int) s;
                                 }
+                            }
+                        }
+                        // a v4 section with the same slot geometry is
+                        // diff-eligible: the re-save decides skip/write from
+                        // its chunk table alone
+                        diff = (version == 4) && (n_max_old == (uint32_t) n_max)
+                                && (record_size_old == (uint64_t) record_size)
+                                && (kv_base + SLOT_CKPT_HDR_SIZE + (size_t) n_max_old * (sizeof(uint32_t) + n_chunks_old * sizeof(uint64_t) + record_size_old) <= old_file_size);
+                        if (diff) {
+                            old_tbl.assign((size_t) n_max * n_chunks, 0);
+                            if (!file->seek(tbl_off) || !file->read_full(old_tbl.data(), old_tbl.size() * sizeof(uint64_t))) {
+                                diff = false;
                             }
                         }
                     }
@@ -3172,30 +3263,57 @@ private:
                 }
             }
 
-            // write the live records (diffed); hash each index entry + record
-            // with XXH3 (v3)
+            // write the live records: each chunk is hashed with XXH3 and
+            // compared against the previous section's chunk table - only the
+            // chunks whose hash changed are written, and the old content is
+            // never read. the section hash covers the slot + chunk hashes
+            // (not the content): the per-chunk table carries the content
+            // integrity, the section hash detects torn writes of the header
+            // region
             seq_diff_hash_state hstate;
             hstate.init(seq_diff_hash_state::algo_t::XXH3);
             std::vector<uint8_t> rec;
+            std::vector<uint64_t> new_tbl((size_t) n_max * n_chunks, 0);
+            size_t n_dirty = 0;
+
             for (size_t i = 0; i < count; ++i) {
                 const common_prompt_checkpoint * ckpt = cks[i];
                 ckpt_serialize_record(*ckpt, record_size, rec);
                 const uint32_t s = (uint32_t) slots[i];
+                const size_t rec_off = slot_off + (size_t) s * record_size;
+                for (size_t j = 0; j < n_chunks; ++j) {
+                    const size_t off = (size_t) j * SLOT_CKPT_CHUNK_SIZE;
+                    const size_t len = std::min(SLOT_CKPT_CHUNK_SIZE, (size_t) record_size - off);
+                    const uint64_t h = ckpt_chunk_hash(rec.data() + off, len);
+                    new_tbl[(size_t) s * n_chunks + j] = h;
+                    if (diff && h == old_tbl[(size_t) s * n_chunks + j]) {
+                        continue;
+                    }
+                    if (!file->seek(rec_off + off) || !file->write_all(rec.data() + off, len)) {
+                        throw std::runtime_error("failed to write the checkpoint record chunk");
+                    }
+                    n_dirty += len;
+                }
                 hstate.update(&s, sizeof(s));
-                hstate.update(rec.data(), rec.size());
-                n_written += slot_section_diff_write(*file, filepath, rec.data(), rec.size(), slot_off + (size_t) s * record_size, file_size);
+                hstate.update(&new_tbl[(size_t) s * n_chunks], n_chunks * sizeof(uint64_t));
             }
+            n_written += n_dirty;
             const uint64_t hash = hstate.final();
 
-            // index table (FIFO order), then the header last, so a torn write leaves
-            // the previous consistent section in place
+            // index table, then the chunk table, then the header last, so a
+            // torn write leaves the previous consistent section in place
             {
                 std::vector<uint8_t> idx(idx_size, 0);
                 for (size_t i = 0; i < count; ++i) {
                     const uint32_t s = (uint32_t) slots[i];
                     memcpy(idx.data() + i * sizeof(s), &s, sizeof(s));
                 }
-                n_written += slot_section_diff_write(*file, filepath, idx.data(), idx.size(), idx_off, file_size);
+                if (!file->seek(idx_off) || !file->write_all(idx.data(), idx.size())) {
+                    throw std::runtime_error("failed to write the checkpoint index table");
+                }
+                if (!file->seek(tbl_off) || !file->write_all(new_tbl.data(), tbl_size)) {
+                    throw std::runtime_error("failed to write the checkpoint chunk table");
+                }
 
                 uint8_t hdr[SLOT_CKPT_HDR_SIZE];
                 uint32_t magic   = SLOT_CKPT_MAGIC;
@@ -3209,8 +3327,11 @@ private:
                 memcpy(hdr + 12, &rs,      sizeof(rs));
                 memcpy(hdr + 20, &cnt,     sizeof(cnt));
                 memcpy(hdr + 24, &hash,    sizeof(hash));
-                n_written += slot_section_diff_write(*file, filepath, hdr, sizeof(hdr), kv_base, file_size);
+                if (!file->seek(kv_base) || !file->write_all(hdr, sizeof(hdr))) {
+                    throw std::runtime_error("failed to write the checkpoint header");
+                }
             }
+            n_written += idx_size + tbl_size + SLOT_CKPT_HDR_SIZE;
         } catch (const std::exception & e) {
             SLT_WRN(slot, "failed to write the context checkpoint appendix to '%s': %s\n", filepath.c_str(), e.what());
             return false;
@@ -3388,7 +3509,201 @@ private:
             }
             if (hstate.final() != section_hash) {
                 SLT_WRN(slot, "context checkpoint appendix in '%s' failed its integrity check - ignored\n", filepath.c_str());
+                ckpt_poison_header(filepath, offset);
                 return 0;
+            }
+        } else if (version == 4) {
+            // v4: header + index + per-chunk hash table. the section hash covers
+            // the slot + chunk hashes, so it is verified from the header region
+            // alone, before any record is read; each record chunk is then
+            // verified against its table entry as it is read
+            uint32_t n_max = 0;
+            uint64_t record_size = 0;
+            uint32_t count = 0;
+            uint64_t section_hash = 0;
+            if (!ckpt_read(ifs, &n_max,       sizeof(n_max),       n_read) ||
+                !ckpt_read(ifs, &record_size, sizeof(record_size), n_read) ||
+                !ckpt_read(ifs, &count,       sizeof(count),       n_read) ||
+                !ckpt_read(ifs, &section_hash, sizeof(section_hash), n_read)) {
+                SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
+                return 0;
+            }
+            if (n_max == 0 || record_size == 0 || count > n_max) {
+                SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
+                return 0;
+            }
+            const size_t n_chunks = ckpt_n_chunks(record_size);
+            const size_t section_size = SLOT_CKPT_HDR_SIZE + (size_t) n_max * (sizeof(uint32_t) + n_chunks * sizeof(uint64_t)) + (size_t) n_max * record_size;
+            n_consumed = section_size;
+            if (n_avail < section_size || n_avail < record_size) {
+                SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
+                return 0;
+            }
+            GGML_ASSERT(offset + section_size <= file_size);
+            GGML_ASSERT(n_chunks >= 1);
+            const size_t idx_off  = offset + SLOT_CKPT_HDR_SIZE;
+            const size_t tbl_off  = idx_off + (size_t) n_max * sizeof(uint32_t);
+            const size_t slot_off = tbl_off + (size_t) n_max * n_chunks * sizeof(uint64_t);
+            GGML_ASSERT(offset <= idx_off && idx_off <= tbl_off && tbl_off <= slot_off);
+            GGML_ASSERT(slot_off + (size_t) n_max * record_size == offset + section_size);
+            std::vector<uint32_t> idx((size_t) n_max, 0);
+            if (!ifs.seekg((std::streamoff) idx_off) || !ifs.read((char *) idx.data(), (std::streamsize) ((size_t) n_max * sizeof(uint32_t)))) {
+                SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
+                return 0;
+            }
+            std::vector<uint64_t> tbl((size_t) n_max * n_chunks, 0);
+            if (!ifs.seekg((std::streamoff) tbl_off) || !ifs.read((char *) tbl.data(), (std::streamsize) ((size_t) n_max * n_chunks * sizeof(uint64_t)))) {
+                SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
+                return 0;
+            }
+            std::vector<bool> used((size_t) n_max, false);
+            for (uint32_t i = 0; i < count; ++i) {
+                if (idx[i] >= n_max || used[idx[i]]) {
+                    SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
+                    return 0;
+                }
+                used[idx[i]] = true;
+            }
+            seq_diff_hash_state hstate;
+            hstate.init(seq_diff_hash_state::algo_t::XXH3);
+            for (uint32_t i = 0; i < count; ++i) {
+                hstate.update(&idx[i], sizeof(idx[i]));
+                hstate.update(&tbl[(size_t) idx[i] * n_chunks], n_chunks * sizeof(uint64_t));
+            }
+            if (hstate.final() != section_hash) {
+                SLT_WRN(slot, "context checkpoint appendix in '%s' failed its integrity check - ignored\n", filepath.c_str());
+                ckpt_poison_header(filepath, offset);
+                return 0;
+            }
+            // a record chunk must match its table entry (0 = the slot held no data)
+            auto check_rec = [&](const uint8_t * buf, uint32_t s) {
+                for (size_t j = 0; j < n_chunks; ++j) {
+                    const size_t off = (size_t) j * SLOT_CKPT_CHUNK_SIZE;
+                    const size_t len = std::min(SLOT_CKPT_CHUNK_SIZE, (size_t) record_size - off);
+                    if (ckpt_chunk_hash(buf + off, len) != tbl[(size_t) s * n_chunks + j]) {
+                        SLT_WRN(slot, "context checkpoint record %u in '%s' failed its integrity check at chunk %zu - ignored\n", s, filepath.c_str(), j);
+                        ckpt_poison_header(filepath, offset);
+                        return false;
+                    }
+                }
+                return true;
+            };
+            {
+                // the record reads overlap with the per-record hash +
+                // deserialize: the worker reads record i+1 while the main
+                // thread processes record i, so the disk stays busy between
+                // records. the section check above guarantees every record
+                // fits in the file. LLAMA_SLOT_LOAD_PREFETCH=0 (or a failed
+                // open) keeps the synchronous path below
+                std::unique_ptr<llama_file> rf;
+                if (count > 0) {
+                    try {
+                        rf = std::make_unique<llama_file>(filepath.c_str(), "rb");
+                    } catch (const std::exception &) {
+                        rf = nullptr;
+                    }
+                }
+                if (rf) {
+                    // all records are record_size, so the ring buffers are
+                    // allocated once and rotated by handle instead of being
+                    // resized per record; destroyed after the pipe: the
+                    // join happens before the buffers are freed
+                    std::array<std::vector<uint8_t>, llama_io_read_prefetch::N_SLOTS> bufs;
+                    std::array<uint32_t, llama_io_read_prefetch::N_SLOTS> recs;
+                    llama_io_read_prefetch pipe(*rf);
+                    if (pipe.enabled()) {
+                        uint64_t pending_read_hnd = 0;
+                        bool ok = true;
+                        auto process = [&](uint64_t hnd) {
+                            const uint32_t s = recs[hnd % recs.size()];
+                            std::vector<uint8_t> & ring = bufs[hnd % bufs.size()];
+                            pipe.consume(hnd, [&]() {
+                                if (!check_rec(ring.data(), s)) {
+                                    ok = false;
+                                }
+                            });
+                            if (!ok) {
+                                return;
+                            }
+                            // move the record out of the ring: the slot is
+                            // re-allocated on its next push
+                            std::vector<uint8_t> rec;
+                            rec.swap(ring);
+                            auto ckpt = std::make_shared<common_prompt_checkpoint>();
+                            auto & cur = *ckpt;
+                            cur.id_task = -1; // not created by a task - marks a checkpoint restored from a slot file
+                            const bool deser_ok = ckpt_deserialize_record(rec.data(), rec.size(), cur);
+                            if (!deser_ok || cur.data_tgt.empty()) {
+                                // a saved checkpoint always holds a target state - an empty blob would roll back without restoring anything
+                                ok = false;
+                            } else {
+                                checkpoints.push_back(std::move(ckpt));
+                            }
+                        };
+                        try {
+                            for (uint32_t i = 0; i < count; ++i) {
+                                const uint32_t s = idx[i];
+                                // keep the worker N_SLOTS-1 records ahead: apply
+                                // the oldest pending record before claiming the next
+                                while (pipe.next_handle() - pending_read_hnd >= llama_io_read_prefetch::N_SLOTS - 1) {
+                                    pipe.consume(pending_read_hnd, [&]() { process(pending_read_hnd); });
+                                    ++pending_read_hnd;
+                                }
+                                const uint64_t hnd = pipe.next_handle();
+                                recs[hnd % recs.size()] = s;
+                                // a consumed-owned slot is empty until its next push
+                                std::vector<uint8_t> & ring = bufs[hnd % bufs.size()];
+                                if (ring.size() < record_size) {
+                                    ring.resize(record_size);
+                                }
+                                pipe.push(slot_off + (size_t) s * record_size, record_size, ring.data());
+                            }
+                            while (pending_read_hnd < pipe.next_handle()) {
+                                pipe.consume(pending_read_hnd, [&]() { process(pending_read_hnd); });
+                                ++pending_read_hnd;
+                            }
+                        } catch (const std::exception &) {
+                            ok = false;
+                        }
+                        if (!ok) {
+                            SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
+                            return 0;
+                        }
+                        t_read_ms  = pipe.t_read_ms();
+                        t_apply_ms = pipe.t_apply_ms();
+                        piped = true;
+                    }
+                }
+            }
+            if (!piped) {
+                std::vector<uint8_t> rec(record_size);
+                for (uint32_t i = 0; i < count; ++i) {
+                    const uint32_t s = idx[i];
+                    const size_t rec_off = slot_off + (size_t) s * record_size;
+                    if (rec_off + record_size > file_size ||
+                        !ifs.seekg((std::streamoff) rec_off)) {
+                        SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
+                        return 0;
+                    }
+                    // the buffer was moved from on the previous iteration
+                    rec.resize(record_size);
+                    if (!ifs.read((char *) rec.data(), (std::streamsize) record_size)) {
+                        SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
+                        return 0;
+                    }
+                    if (!check_rec(rec.data(), s)) {
+                        return 0;
+                    }
+                    auto ckpt = std::make_shared<common_prompt_checkpoint>();
+                    auto & cur = *ckpt;
+                    cur.id_task = -1; // not created by a task - marks a checkpoint restored from a slot file
+                    if (!ckpt_deserialize_record(rec.data(), record_size, cur) || cur.data_tgt.empty()) {
+                        // a saved checkpoint always holds a target state - an empty blob would roll back without restoring anything
+                        SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
+                        return 0;
+                    }
+                    checkpoints.push_back(std::move(ckpt));
+                }
             }
         } else {
             // v1: variable-length records, read sequentially
@@ -3835,7 +4150,8 @@ private:
                     // which pins the draft appendix base offset between saves
                     const size_t record_size = ckpt_record_size(*slot);
                     const size_t n_max = (size_t) params_base.n_ctx_checkpoints;
-                    const size_t ckpt_section_size = SLOT_CKPT_HDR_SIZE + n_max * (sizeof(uint32_t) + record_size);
+                    const size_t n_chunks = (record_size + SLOT_CKPT_CHUNK_SIZE - 1) / SLOT_CKPT_CHUNK_SIZE;
+                    const size_t ckpt_section_size = SLOT_CKPT_HDR_SIZE + n_max * (sizeof(uint32_t) + n_chunks * sizeof(uint64_t) + record_size);
                     size_t nwrite_ckpt = 0;
                     if (!save_slot_checkpoints(filepath, *slot, kv_base, record_size, nwrite_ckpt)) {
                         send_error(task, "Unable to save slot: incomplete context checkpoints", ERROR_TYPE_SERVER);
