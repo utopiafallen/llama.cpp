@@ -3362,6 +3362,7 @@ private:
         }
 
         std::unique_ptr<slot_save_file> file;
+        double t_ckpt_disk_ms = 0.0;
         try {
             file = slot_save_file::open_rw(filepath);
         } catch (const std::exception &) {
@@ -3480,18 +3481,26 @@ private:
             // never read. the section hash covers the slot + chunk hashes
             // (not the content): the per-chunk table carries the content
             // integrity, the section hash detects torn writes of the header
-            // region
+            // region. the dirty chunk writes run on the prefetch worker:
+            // while it writes, the main thread serializes and hashes the
+            // next records
             seq_diff_hash_state hstate;
             hstate.init(seq_diff_hash_state::algo_t::XXH3);
             std::vector<uint8_t> rec;
             std::vector<uint64_t> new_tbl((size_t) n_max * n_chunks, 0);
             size_t n_dirty = 0;
+            std::unique_ptr<llama_file> wfile = std::make_unique<llama_file>(filepath.c_str(), "r+b");
+            llama_io_write_prefetch wpipe(*wfile);
 
             for (size_t i = 0; i < count; ++i) {
                 const common_prompt_checkpoint * ckpt = cks[i];
                 ckpt_serialize_record(*ckpt, record_size, rec);
                 const uint32_t s = (uint32_t) slots[i];
                 const size_t rec_off = slot_off + (size_t) s * record_size;
+                // in-flight jobs of this record: the record buffer is
+                // reused on the next iteration, so every job of it must be
+                // on disk before the re-serialize
+                std::vector<uint64_t> pend;
                 for (size_t j = 0; j < n_chunks; ++j) {
                     const size_t off = (size_t) j * SLOT_CKPT_CHUNK_SIZE;
                     const size_t len = std::min(SLOT_CKPT_CHUNK_SIZE, (size_t) record_size - off);
@@ -3500,16 +3509,25 @@ private:
                     if (diff && h == old_tbl[(size_t) s * n_chunks + j]) {
                         continue;
                     }
-                    if (!file->seek(rec_off + off) || !file->write_all(rec.data() + off, len)) {
-                        throw std::runtime_error("failed to write the checkpoint record chunk");
+                    // the ring holds N_SLOTS job descriptors: consume the
+                    // oldest before claiming another slot for it
+                    while (pend.size() >= llama_io_write_prefetch::N_SLOTS) {
+                        wpipe.wait_ready(pend.front());
+                        pend.erase(pend.begin());
                     }
+                    pend.push_back(wpipe.push(rec_off + off, len, rec.data() + off));
                     n_dirty += len;
+                }
+                for (const uint64_t h : pend) {
+                    wpipe.wait_ready(h);
                 }
                 hstate.update(&s, sizeof(s));
                 hstate.update(&new_tbl[(size_t) s * n_chunks], n_chunks * sizeof(uint64_t));
             }
             n_written += n_dirty;
             const uint64_t hash = hstate.final();
+            wpipe.finish();
+            t_ckpt_disk_ms = wpipe.t_write_ms();
 
             // index table, then the chunk table, then the header last, so a
             // torn write leaves the previous consistent section in place
@@ -3548,8 +3566,8 @@ private:
             return false;
         }
 
-        SLT_INF(slot, "wrote the context checkpoint appendix (%zu live, %.3f MiB) to '%s'\n",
-                slot.prompt.checkpoints.size(), (float) n_written / 1024 / 1024, filepath.c_str());
+        SLT_INF(slot, "wrote the context checkpoint appendix (%zu live, %.3f MiB, disk %.1f ms) to '%s'\n",
+                slot.prompt.checkpoints.size(), (float) n_written / 1024 / 1024, t_ckpt_disk_ms, filepath.c_str());
         return true;
     }
 
