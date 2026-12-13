@@ -40,6 +40,11 @@
 #include <utility>
 #include <fstream>
 #if defined(_WIN32)
+#   define WIN32_LEAN_AND_MEAN
+#   ifndef NOMINMAX
+#       define NOMINMAX
+#   endif
+#   include <windows.h>
 #   include <io.h>
 #else
 #   include <unistd.h>
@@ -87,6 +92,19 @@ struct slot_save_file {
 
     bool resize(size_t n) const {
 #if defined(_WIN32)
+        // _chsize_s zero-fills the extended range (the C2 object reuse
+        // guarantee), a full write of the range; SetFileValidData marks it
+        // valid without the fill. safe here: the save format is
+        // self-describing and overwrites every listed chunk, so the unfilled
+        // tail is never read back
+        {
+            const HANDLE h = (HANDLE) _get_osfhandle(_fileno(f));
+            LARGE_INTEGER li;
+            li.QuadPart = (LONGLONG) n;
+            if (SetFilePointerEx(h, li, nullptr, FILE_BEGIN) && SetEndOfFile(h) && SetFileValidData(h, li.QuadPart)) {
+                return true;
+            }
+        }
         return _chsize_s(_fileno(f), (int64_t) n) == 0;
 #else
         return ftruncate(fileno(f), (off_t) n) == 0;
@@ -109,15 +127,6 @@ struct slot_save_file {
         return fwrite(src, 1, len, f) == len && fflush(f) == 0;
     }
 };
-
-// fix problem with std::min and std::max
-#if defined(_WIN32)
-#define WIN32_LEAN_AND_MEAN
-#ifndef NOMINMAX
-#   define NOMINMAX
-#endif
-#include <windows.h>
-#endif
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
