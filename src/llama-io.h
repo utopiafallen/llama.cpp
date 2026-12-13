@@ -220,3 +220,99 @@ private:
     void finish_impl(bool propagate);
     void worker_loop();
 };
+
+// ---------------------------------------------------------------------------
+// prefetch ring buffer for the seq state save (write) path
+// ---------------------------------------------------------------------------
+//
+// The save-side serializers (llama_io_write_diff, the slot checkpoint
+// writer) interleave device->host tensor copies (ggml_backend_tensor_get)
+// and per-chunk XXH3 hashing with the disk writes. This class moves the
+// disk writes to a worker thread so the producer can overlap the two: it
+// feeds finished chunks - already hashed and diff-decided - and the worker
+// writes them to the file in push order.
+//
+// The ring is the mirror image of llama_io_read_prefetch, tracked with two
+// monotonic u64 cursors, each written by exactly one thread:
+//   tail - the caller: the next slot to claim; push() writes the item
+//          (pos, size, src) into slots[tail % N_SLOTS], advances tail and
+//          returns the old value as the work handle
+//   head - the worker: the number of claimed items it has written; it
+//          works while head < tail, starting from head
+// The slot index of a cursor is cursor % N_SLOTS; the ring holds the items
+// [head, tail). The caller knows its item is done when handle < head. The
+// cursors only grow for the lifetime of the ring, so no wraparound
+// handling is needed.
+//
+// invariants:
+//   - the worker is the only thread that writes the file handle while the
+//     pipeline is on; main-thread file access only happens after
+//     finish()/join() (the worker is drained and joined)
+//   - items are written in push order, so the caller's diff decisions stay
+//     consistent with the on-disk layout (the worker never hashes)
+//   - the caller's item buffers must stay alive until the item is consumed;
+//     the caller waits (wait_ready) before reusing a buffer and joins the
+//     pipe (finish()/join()) before freeing it
+//   - the caller is both producer and consumer: it must not claim more than
+//     N_SLOTS items before consuming (a claim that waited for space would
+//     wait on itself)
+//
+// There are no locks or condvars: both threads spin-wait with short sleeps
+// on the atomic cursors, and each cursor transition (release store by the
+// writer, acquire load by the reader) publishes the slot descriptor to the
+// other thread.
+//
+// LLAMA_SLOT_SAVE_PREFETCH=0 disables the pipeline (synchronous writes)
+class llama_io_write_prefetch {
+public:
+    static constexpr size_t N_SLOTS = 4;
+
+    explicit llama_io_write_prefetch(struct llama_file & file, const char * env = "LLAMA_SLOT_SAVE_PREFETCH");
+    ~llama_io_write_prefetch();
+
+    llama_io_write_prefetch(const llama_io_write_prefetch &) = delete;
+    llama_io_write_prefetch & operator=(const llama_io_write_prefetch &) = delete;
+
+    // claim a ring slot and queue a write of `size` bytes from a
+    // caller-owned buffer at `pos` in the file; the buffer must stay alive
+    // until the write is consumed; returns the work handle
+    uint64_t push(uint64_t pos, size_t size, const uint8_t * src);
+
+    // spin until the claimed write has reached the file
+    void wait_ready(uint64_t handle);
+
+    // stop the worker after it has drained the claimed items, join it and
+    // rethrow the first error; idempotent
+    void finish();
+
+    // like finish(), but never rethrows (for destructors)
+    void join();
+
+    double t_write_ms() const;  // worker file-write time
+
+private:
+    struct slot_t {
+        uint64_t pos  = 0;
+        size_t   size = 0;
+        const uint8_t * src = nullptr;
+    };
+
+    struct llama_file & f;
+
+    bool on = false;
+    std::atomic_bool done = false; // caller -> worker: no more items will be claimed
+    std::atomic_bool failed = false; // worker -> caller: a write failed, see eptr
+
+    // cursors, one writer each, see the class comment
+    std::atomic_uint64_t tail = 0;
+    std::atomic_uint64_t head = 0;
+
+    slot_t slots[N_SLOTS];
+    std::exception_ptr eptr; // written by the worker, read once failed is set
+    std::thread worker;
+
+    size_t t_write_us = 0; // worker only
+
+    void finish_impl(bool propagate);
+    void worker_loop();
+};
