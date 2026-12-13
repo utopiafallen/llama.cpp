@@ -151,8 +151,11 @@ void llama_io_read_prefetch::finish_impl(bool propagate) {
 }
 
 void llama_io_read_prefetch::worker_loop() {
-    for (;!done;) {
+    for (;;) {
         if (head == tail) {
+            if (done) {
+                break;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(0));
             continue;
         }
@@ -164,6 +167,114 @@ void llama_io_read_prefetch::worker_loop() {
             f.read_raw(slots[s].dst, slots[s].size);
             t_read_us += (size_t) ((int64_t) now_us() - t0);
             head++; // the caller sees the buffer once it sees head
+        } catch (...) {
+            eptr = std::current_exception();
+            failed = true;
+            return;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// llama_io_write_prefetch
+// ---------------------------------------------------------------------------
+
+llama_io_write_prefetch::llama_io_write_prefetch(struct llama_file & file, const char * env) : f(file) {
+    const char * e = getenv(env);
+    on = !(e && atoi(e) == 0);
+    if (on) {
+        worker = std::thread([this] { worker_loop(); });
+    }
+}
+
+llama_io_write_prefetch::~llama_io_write_prefetch() {
+    // a destructor may run while another error is already propagating -
+    // never rethrow from here
+    finish_impl(false);
+}
+
+uint64_t llama_io_write_prefetch::push(uint64_t pos, size_t size, const uint8_t * src) {
+    GGML_ASSERT(size > 0);
+    GGML_ASSERT(src != nullptr);
+    GGML_ASSERT(pos <= f.size() && size <= f.size() - pos);
+    if (failed) {
+        std::rethrow_exception(eptr);
+    }
+    if (done) {
+        throw std::runtime_error("llama_io_write_prefetch: push after finish");
+    }
+    const uint64_t item = tail.load(std::memory_order_relaxed); // the caller is the sole writer of tail
+    if (!on) {
+        // synchronous path: write inline and advance both cursors so the
+        // wait_ready() contract stays valid
+        const int64_t t0 = (int64_t) now_us();
+        f.seek(pos, SEEK_SET);
+        f.write_raw(src, size);
+        t_write_us += (size_t) ((int64_t) now_us() - t0);
+        head.store(item + 1, std::memory_order_relaxed);
+        tail.store(item + 1, std::memory_order_relaxed);
+        return item;
+    }
+    // the caller is both producer and consumer, so claiming while the ring
+    // is full would wait on itself
+    GGML_ASSERT(item - head < N_SLOTS);
+    const size_t s = (size_t) (item % N_SLOTS);
+    slots[s].pos  = pos;
+    slots[s].size = size;
+    slots[s].src  = src;
+    tail.store(item + 1, std::memory_order_release); // the worker sees the slot once it sees tail
+    return item;
+}
+
+void llama_io_write_prefetch::wait_ready(uint64_t handle) {
+    for (;head <= handle;) { // head counts done items; item handle is done at head == handle+1
+        if (failed) {
+            std::rethrow_exception(eptr);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(0));
+    }
+}
+
+void llama_io_write_prefetch::finish() {
+    finish_impl(true);
+}
+
+void llama_io_write_prefetch::join() {
+    finish_impl(false);
+}
+
+double llama_io_write_prefetch::t_write_ms() const {
+    return t_write_us / 1000.0;
+}
+
+void llama_io_write_prefetch::finish_impl(bool propagate) {
+    if (!on || done) {
+        return;
+    }
+    done = true;
+    worker.join();
+    if (propagate && failed) {
+        std::rethrow_exception(eptr);
+    }
+}
+
+void llama_io_write_prefetch::worker_loop() {
+    for (;;) {
+        if (head == tail) {
+            if (done) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(0));
+            continue;
+        }
+
+        const size_t s = (size_t) (head % N_SLOTS);
+        const int64_t t0 = (int64_t) now_us();
+        try {
+            f.seek((size_t) slots[s].pos, SEEK_SET);
+            f.write_raw(slots[s].src, slots[s].size);
+            t_write_us += (size_t) ((int64_t) now_us() - t0);
+            head++; // the caller sees the job done once it sees head
         } catch (...) {
             eptr = std::current_exception();
             failed = true;

@@ -3724,8 +3724,12 @@ public:
         , lay(lay)
         , chunk_size(chunk_size)
         , old_size(old ? old->size() : 0)
-        , buf(new uint8_t[chunk_size])
+        , aio(dst)
         , oldbuf(new uint8_t[chunk_size]) {
+        for (auto & sp : slots) {
+            sp = new uint8_t[chunk_size];
+        }
+        buf = slots[0];
         hash.init(seq_diff_hash_state::algo_t::XXH3);
         const size_t n_chunks = llama_seq_diff_n_chunks(
                 lay.n_tokens, lay.n_used, lay.meta_size, lay.ranges, lay.layers,
@@ -3766,7 +3770,11 @@ public:
     }
 
     ~llama_io_write_diff() {
-        delete[] buf;
+        // the worker must be joined before its slot buffers go away
+        aio.join();
+        for (auto & sp : slots) {
+            delete[] sp;
+        }
         delete[] oldbuf;
     }
 
@@ -3804,6 +3812,7 @@ public:
             const size_t space = chunk_size - buf_used;
             if (buf_used == 0) {
                 buf_off = reg_off + reg_recv;
+                claim();
             }
             const size_t take = std::min({size, space, (size_t) (reg_total - reg_recv)});
             GGML_ASSERT(take > 0);
@@ -3826,7 +3835,9 @@ public:
         GGML_ASSERT(tensor != nullptr);
         GGML_ASSERT(offset + size <= (size_t) ggml_nelements(tensor) * ggml_type_size(tensor->type));
         temp_buffer.resize(size);
+        const int64_t t0 = ggml_time_us();
         ggml_backend_tensor_get(tensor, temp_buffer.data(), offset, size);
+        t_get_us += (size_t) (ggml_time_us() - t0);
         GGML_ASSERT(temp_buffer.size() == size);
         write(temp_buffer.data(), temp_buffer.size());
     }
@@ -3855,6 +3866,13 @@ public:
     uint64_t data_base = 0; // file offset of the token section (after the chunk table)
     const std::vector<std::array<uint64_t, 3>> & chunk_table() const { return table; }
 
+    // drain the chunk-write worker; idempotent
+    void finish() {
+        aio.finish();
+    }
+    double t_get_ms()   const { return t_get_us / 1000.0; }
+    double t_write_ms() const { return aio.t_write_ms(); }
+
 private:
     enum class sec { TOKENS, NSTREAM, CCOUNT, META, DESC, KD, VD, RCR, END };
 
@@ -3863,6 +3881,10 @@ private:
     const layout & lay;
     size_t chunk_size;
     size_t old_size;
+
+    // the disk-write worker: dirty chunk jobs are pushed from the producer
+    // thread and written in stream order, overlapping the tensor_get + hash
+    llama_io_write_prefetch aio;
 
     uint64_t meta_base;
     uint64_t desc_base;
@@ -3873,10 +3895,16 @@ private:
     seq_diff_hash_state hash;
     size_t   n_bytes_valid = 0;
 
-    uint8_t * buf;       // new-bytes chunk buffer
+    // new-bytes chunk buffers, one per ring slot: a filled chunk stays in
+    // its slot until the disk-write worker has written it
+    std::array<uint8_t *, llama_io_write_prefetch::N_SLOTS> slots;
+    uint8_t * buf;       // current chunk buffer (one of slots[])
+    std::array<uint64_t, llama_io_write_prefetch::N_SLOTS> slot_hnd{}; // in-flight job per slot, 0 = free
+    uint64_t n_chunks_done = 0; // completed chunks; the current chunk index
     uint8_t * oldbuf;    // old-bytes compare buffer
     size_t   buf_used = 0;
     uint64_t buf_off  = 0; // file offset where buf[0] lands
+    size_t   t_get_us = 0; // cumulative tensor_get time (producer)
 
     // the new chunk table, in stream order, written into the header
     std::vector<std::array<uint64_t, 3>> table;
@@ -3906,6 +3934,7 @@ private:
         while (done < size) {
             const size_t take = std::min(chunk_size, size - done);
             GGML_ASSERT(take > 0 && take <= chunk_size);
+            claim();
             memcpy(buf, d + done, take);
             buf_used = take;
             buf_off  = file_off + done;
@@ -3970,44 +3999,61 @@ private:
 
     uint64_t rec_len = 0;
 
+    // point buf at the current chunk's ring slot; when the slot holds an
+    // in-flight job of a previous chunk, wait for the worker to finish it
+    // before the buffer is reused
+    void claim() {
+        const size_t i = (size_t) (n_chunks_done % llama_io_write_prefetch::N_SLOTS);
+        if (buf != slots[i]) {
+            const uint64_t h = slot_hnd[i];
+            if (h != 0) {
+                aio.wait_ready(h);
+            }
+            slot_hnd[i] = 0;
+            buf = slots[i];
+        }
+        GGML_ASSERT(buf_used == 0);
+    }
+
     // diff buf[0..buf_used) against the old file at buf_off. A chunk table
     // entry with a matching (file_off, len) and an equal hash skips the old
     // read entirely; without a matching entry the old bytes are read and
-    // compared
+    // compared. A dirty chunk is pushed to the disk-write worker, which
+    // writes it while the producer hashes the next chunks
     void flush_chunk() {
         if (buf_used == 0) {
             return;
         }
         const uint64_t h = XXH3_64bits(buf, buf_used);
         table.push_back({ h, buf_off, (uint32_t) buf_used });
+        bool dirty = true;
         for (const auto & e : lay.old_table) {
             if (e[1] == buf_off && e[2] == (uint64_t) buf_used) {
-                if (e[0] != h) {
-                    // the chunk changed: rewrite it in place
-                    dst.seek(buf_off, SEEK_SET);
-                    dst.write_raw(buf, buf_used);
-                    n_bytes_written += buf_used;
-                }
-                buf_used = 0;
-                return;
+                dirty = (e[0] != h);
+                break;
             }
         }
-        // no matching old entry (no old file, or shifted boundaries): old
-        // bytes past the old file size are treated as zeros, so the buffer is
-        // pre-zeroed and only the overlap is read
-        GGML_ASSERT(buf_used > 0 && buf_used <= chunk_size);
-        memset(oldbuf, 0, buf_used);
-        if (old != nullptr && buf_off < old_size) {
-            const size_t n_overlap = std::min(buf_used, old_size - buf_off);
-            GGML_ASSERT(n_overlap <= chunk_size);
-            old->seek(buf_off, SEEK_SET);
-            old->read_raw(oldbuf, n_overlap);
+        if (dirty) {
+            // no matching old entry (no old file, or shifted boundaries):
+            // old bytes past the old file size are treated as zeros, so the
+            // comparison buffer is pre-zeroed and only the overlap is read
+            GGML_ASSERT(buf_used > 0 && buf_used <= chunk_size);
+            memset(oldbuf, 0, buf_used);
+            if (old != nullptr && buf_off < old_size) {
+                const size_t n_overlap = std::min(buf_used, old_size - buf_off);
+                GGML_ASSERT(n_overlap <= chunk_size);
+                old->seek(buf_off, SEEK_SET);
+                old->read_raw(oldbuf, n_overlap);
+            }
+            dirty = (memcmp(oldbuf, buf, buf_used) != 0);
         }
-        if (memcmp(oldbuf, buf, buf_used) != 0) {
-            dst.seek(buf_off, SEEK_SET);
-            dst.write_raw(buf, buf_used);
+        if (dirty) {
+            const size_t i = (size_t) (n_chunks_done % llama_io_write_prefetch::N_SLOTS);
+            GGML_ASSERT(buf == slots[i]);
+            slot_hnd[i] = aio.push(buf_off, buf_used, buf);
             n_bytes_written += buf_used;
         }
+        n_chunks_done++;
         buf_used = 0;
     }
 
@@ -4262,280 +4308,6 @@ private:
     std::vector<uint8_t> temp_buffer;
 };
 
-// ---------------------------------------------------------------------------
-// prefetch ring buffer for the seq state serializer
-// ---------------------------------------------------------------------------
-//
-// The serializer feeds the stream from a single thread, where every tensor
-// write does a blocking device->host copy (ggml_backend_tensor_get). The
-// wrapper overlaps that copy with the downstream hash/route/file-write work:
-// a copy worker thread fills a ring of slot buffers while the producer
-// thread drains the items into the inner io in stream order.
-//
-// invariants:
-//   - items are enqueued in stream order and drained from the front, so the
-//     inner io receives exactly the original byte stream
-//   - the worker is the only thread calling the backend for these copies
-//   - the inner io is only touched from the producer thread
-//
-// LLAMA_SLOT_SAVE_PREFETCH=0 disables the pipeline (synchronous passthrough)
-class llama_io_write_prefetch : public llama_io_write_i {
-public:
-    static constexpr size_t N_SLOTS = 4;
-
-    explicit llama_io_write_prefetch(llama_io_write_i & inner_io) : inner(inner_io) {
-        const char * e = getenv("LLAMA_SLOT_SAVE_PREFETCH");
-        enabled = !(e && atoi(e) == 0);
-        slots.resize(N_SLOTS);
-        for (size_t i = 0; i < N_SLOTS; ++i) {
-            free_slots.push_back((int) i);
-        }
-        if (enabled) {
-            worker = std::thread([this] { worker_loop(); });
-        }
-    }
-
-    ~llama_io_write_prefetch() {
-        // a destructor may run while another error is already propagating -
-        // never rethrow from here
-        finish_impl(false);
-    }
-
-    llama_io_write_prefetch(const llama_io_write_prefetch &) = delete;
-    llama_io_write_prefetch & operator=(const llama_io_write_prefetch &) = delete;
-
-    void write(const void * src, size_t size) override {
-        if (size == 0) {
-            return;
-        }
-        GGML_ASSERT(src != nullptr);
-        if (!enabled) {
-            inner.write(src, size);
-            return;
-        }
-        item it;
-        it.data.assign((const uint8_t *) src, (const uint8_t *) src + size);
-        it.size = size;
-        GGML_ASSERT(it.data.size() == size);
-        it.ready = true;
-        {
-            std::lock_guard<std::mutex> lk(mtx);
-            GGML_ASSERT(!finished);
-            q.push_back(std::move(it));
-        }
-        cv_worker.notify_one();
-        drain_to(2 * N_SLOTS);
-    }
-
-    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
-        if (size == 0) {
-            return;
-        }
-        GGML_ASSERT(tensor != nullptr);
-        GGML_ASSERT(offset + size <= (size_t) ggml_nelements(tensor) * ggml_type_size(tensor->type));
-        if (!enabled) {
-            temp.resize(size);
-            ggml_backend_tensor_get(tensor, temp.data(), offset, size);
-            inner.write(temp.data(), size);
-            return;
-        }
-        item it;
-        it.t = tensor;
-        it.t_off = offset;
-        it.size = size;
-        {
-            std::lock_guard<std::mutex> lk(mtx);
-            GGML_ASSERT(!finished);
-            q.push_back(std::move(it));
-        }
-        cv_worker.notify_one();
-        drain_to(2 * N_SLOTS);
-    }
-
-    size_t n_bytes() override {
-        return inner.n_bytes();
-    }
-
-    // drain the queue, join the worker, rethrow the first error; idempotent
-    void finish() {
-        finish_impl(true);
-    }
-
-    double t_get_ms()   const { return t_get_us / 1000.0; }
-    double t_drain_ms() const { return t_drain_us / 1000.0; }
-
-private:
-    struct item {
-        std::vector<uint8_t> data;   // raw bytes (owned); empty for tensor items
-        ggml_tensor * t = nullptr;   // tensor to fetch, or nullptr
-        size_t t_off  = 0;
-        size_t size   = 0;           // tensor size (raw items: data.size())
-        int    slot   = -1;          // ring slot the worker fills; held until drained
-        bool   started = false;      // the worker has picked the item up
-        bool   ready   = false;      // the data is available
-    };
-
-    llama_io_write_i & inner;
-
-    bool enabled   = true;
-    bool finished  = false;
-    bool done      = false;          // no more items will be enqueued
-
-    std::deque<item> q;
-    std::vector<int> free_slots;
-    std::vector<std::vector<uint8_t>> slots;
-    std::mutex mtx;
-    std::condition_variable cv_worker;   // worker: a new item, a slot, or done
-    std::condition_variable cv_drain;    // producer: the head item is ready
-    std::exception_ptr eptr;
-
-    std::thread worker;
-    std::vector<uint8_t> temp;   // buffers of the synchronous (disabled) path
-
-    size_t t_get_us   = 0;       // cumulative tensor_get time (worker)
-    size_t t_drain_us = 0;       // cumulative inner.write time (producer)
-
-    // drain items from the front until the queue is below max_depth; blocks
-    // only while the worker has not filled the head item
-    void drain_to(size_t max_depth) {
-        for (;;) {
-            {
-                std::lock_guard<std::mutex> lk(mtx);
-                if (eptr != nullptr || q.empty() || q.size() < max_depth) {
-                    return;
-                }
-            }
-            drain_head();
-        }
-    }
-
-    // drain one item; errors are stored in eptr, never thrown
-    void drain_head() {
-        item it;
-        int slot = -1;
-        {
-            std::unique_lock<std::mutex> lk(mtx);
-            GGML_ASSERT(!q.empty());
-            cv_drain.wait(lk, [this] { return q.front().ready || eptr != nullptr; });
-            if (eptr != nullptr) {
-                return;
-            }
-            it   = std::move(q.front());
-            q.pop_front();
-            slot = it.slot;
-        }
-        GGML_ASSERT(it.ready);
-        const int64_t t0 = ggml_time_us();
-        try {
-            if (slot >= 0) {
-                // the slot stays ours until the write is done: the worker may
-                // resize it for the next fetch as soon as it is released
-                GGML_ASSERT(it.t != nullptr);
-                GGML_ASSERT(it.size > 0);
-                GGML_ASSERT(slots[slot].size() == it.size);
-                inner.write(slots[slot].data(), it.size);
-            } else {
-                GGML_ASSERT(it.t == nullptr);
-                GGML_ASSERT(it.data.size() > 0);
-                inner.write(it.data.data(), it.data.size());
-            }
-        } catch (...) {
-            std::lock_guard<std::mutex> lk(mtx);
-            eptr = std::current_exception();
-            cv_worker.notify_all();
-            return;
-        }
-        t_drain_us += (size_t) (ggml_time_us() - t0);
-        if (slot >= 0) {
-            std::lock_guard<std::mutex> lk(mtx);
-            free_slots.push_back(slot);
-            cv_worker.notify_one();
-        }
-    }
-
-    // shared by finish() and the destructor: drain, join, optionally rethrow
-    void finish_impl(bool propagate) {
-        if (!enabled || finished) {
-            return;
-        }
-        finished = true;
-        {
-            std::lock_guard<std::mutex> lk(mtx);
-            done = true;
-        }
-        cv_worker.notify_all();
-        drain_to(0);
-        worker.join();
-        {
-            std::lock_guard<std::mutex> lk(mtx);
-            GGML_ASSERT(q.empty());
-        }
-        if (propagate && eptr) {
-            std::exception_ptr e = eptr;
-            eptr = nullptr;
-            std::rethrow_exception(e);
-        }
-    }
-
-    void worker_loop() {
-        for (;;) {
-            item * it = nullptr;
-            int    s  = -1;
-            {
-                std::unique_lock<std::mutex> lk(mtx);
-                cv_worker.wait(lk, [this] {
-                    for (const auto & x : q) {
-                        if (x.t != nullptr && !x.started) {
-                            return true;
-                        }
-                    }
-                    return done;
-                });
-                for (auto & x : q) {
-                    if (x.t != nullptr && !x.started) {
-                        it = &x;
-                        break;
-                    }
-                }
-                if (eptr != nullptr) {
-                    return;   // the save is aborted
-                }
-                if (it == nullptr) {
-                    if (done) {
-                        return;   // no work left
-                    }
-                    continue;     // spurious wakeup
-                }
-                it->started = true;
-                // one slot per in-flight fetch; the producer returns the
-                // slot when the item is drained
-                cv_worker.wait(lk, [this] { return eptr != nullptr || !free_slots.empty(); });
-                if (eptr != nullptr) {
-                    return;
-                }
-                it->slot = free_slots.back();
-                free_slots.pop_back();
-                GGML_ASSERT(it->slot >= 0 && it->slot < (int) slots.size());
-                GGML_ASSERT(it->size > 0);
-                slots[it->slot].resize(it->size);
-                s = it->slot;
-            }
-            GGML_ASSERT(s >= 0 && s < (int) slots.size());
-            GGML_ASSERT(slots[s].size() == it->size);
-            const int64_t t0 = ggml_time_us();
-            try {
-                ggml_backend_tensor_get(it->t, slots[s].data(), it->t_off, it->size);
-                std::lock_guard<std::mutex> lk(mtx);
-                t_get_us += (size_t) (ggml_time_us() - t0);
-                it->ready = true;
-            } catch (...) {
-                std::lock_guard<std::mutex> lk(mtx);
-                eptr = std::current_exception();
-            }
-            cv_drain.notify_all();
-        }
-    }
-};
 
 class llama_io_read_file : public llama_io_read_i {
 public:
@@ -5319,11 +5091,10 @@ size_t llama_context::state_seq_save_file_v4(llama_seq_id seq_id, const char * f
     file->write_u32((uint32_t) n_token_count);
     file->write_raw(tokens, sizeof(llama_token) * n_token_count);
 
-    // save the context state using stream saving
+    // save the context state using stream saving (the v4 fallback is a
+    // sequential append: no offset-based chunk jobs, so no write pipeline)
     llama_io_write_file io(file.get());
-    llama_io_write_prefetch aio(io);
-    state_seq_write_data(aio, seq_id, 0);
-    aio.finish();
+    state_seq_write_data(io, seq_id, 0);
 
     const size_t res = file->tell();
     GGML_ASSERT(res == sizeof(uint32_t) * 3 + sizeof(llama_token) * n_token_count + io.n_bytes());
@@ -5532,12 +5303,14 @@ bool llama_context::state_seq_save_file_diff(
     iolay.old_table = std::move(old_table);
 
     llama_io_write_diff io(*file, of.get(), iolay, LLAMA_SEQ_SAVE_DIFF_CHUNK_SIZE);
-    llama_io_write_prefetch aio(io);
-    aio.write(tokens, sizeof(llama_token) * n);
-    state_seq_write_data(aio, seq_id, 0);
-    aio.finish();
-    const int64_t t_save_write = ggml_time_us();
+    io.write(tokens, sizeof(llama_token) * n);
+    state_seq_write_data(io, seq_id, 0);
+    // finalize flushes the trailing chunk, which may enqueue one last job:
+    // it must run while the write ring is still active
     const uint64_t used_hash = io.finalize();
+    const int64_t t_save_produce = ggml_time_us();
+    io.finish();
+    const int64_t t_save_write = ggml_time_us();
     const size_t n_written = io.n_bytes_written;
     const auto & chunk_table = io.chunk_table();
 
@@ -5574,15 +5347,16 @@ bool llama_context::state_seq_save_file_diff(
         file->write_raw(&used_hash, 8);
     }
     const int64_t t_save_hdr = ggml_time_us();
-    LLAMA_LOG_INFO("%s: seq %d diff save: layout=%6.1f | probe=%5.1f | open=%5.1f | write=%7.1f | hdr=%5.1f ms | get=%6.1f | drain=%6.1f ms | wrote %zu/%zu B | noop=%d\n",
+    LLAMA_LOG_INFO("%s: seq %d diff save: layout=%6.1f | probe=%5.1f | open=%5.1f | write=%7.1f | hdr=%5.1f ms | get=%6.1f | disk=%6.1f | drain=%6.1f ms | wrote %zu/%zu B | noop=%d\n",
             __func__, (int) seq_id,
             (t_save_layout - t_save0) / 1000.0,
             (t_save_probe - t_save_layout) / 1000.0,
             (t_save_open - t_save_probe) / 1000.0,
             (t_save_write - t_save_open) / 1000.0,
             (t_save_hdr - t_save_write) / 1000.0,
-            aio.t_get_ms(),
-            aio.t_drain_ms(),
+            io.t_get_ms(),
+            io.t_write_ms(),
+            (t_save_write - t_save_produce) / 1000.0,
             n_written, (size_t) file_size, (int) is_noop);
 
     if (stats) {
