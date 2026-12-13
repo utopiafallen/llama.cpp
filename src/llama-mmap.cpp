@@ -655,6 +655,20 @@ bool llama_file::resize(const size_t size) {
         return false;
     }
 #if defined(_WIN32)
+    // _chsize_s zero-fills the extended range (the C2 object reuse
+    // guarantee), a full write of the range; SetFileValidData marks it
+    // valid without the fill. safe here: the save format is
+    // self-describing and overwrites every listed chunk, so the unfilled
+    // tail is never read back
+    {
+        const HANDLE h = (HANDLE) _get_osfhandle(_fileno(pimpl->fp));
+        LARGE_INTEGER li;
+        li.QuadPart = (LONGLONG) size;
+        if (SetFilePointerEx(h, li, nullptr, FILE_BEGIN) && SetEndOfFile(h) && SetFileValidData(h, li.QuadPart)) {
+            pimpl->size = size;
+            return true;
+        }
+    }
     const bool ok = _chsize_s(_fileno(pimpl->fp), (int64_t) size) == 0;
 #else
     const bool ok = ::ftruncate(fileno(pimpl->fp), (off_t) size) == 0;
