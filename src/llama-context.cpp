@@ -20,6 +20,13 @@
 #include <array>
 #include <cinttypes>
 #include <cmath>
+#include <set>
+#include <new>
+#if defined(_WIN32)
+#include <malloc.h>
+#else
+#include <cstdlib>
+#endif
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -3725,9 +3732,10 @@ public:
         , oldbuf(new uint8_t[chunk_size]) {
         memset(oldbuf, 0, chunk_size);
         for (auto & sp : slots) {
-            sp = new uint8_t[chunk_size];
+            sp.ptr = new uint8_t[chunk_size];
         }
-        buf = slots[0];
+        buf = slots[0].ptr;
+        cur_hnd = &slot_hnd[0];
         hash.init(seq_diff_hash_state::algo_t::XXH3);
         const size_t n_chunks = llama_seq_diff_n_chunks(
                 lay.n_tokens, lay.n_used, lay.meta_size, lay.ranges, lay.layers,
@@ -3765,13 +3773,90 @@ public:
             reg_total = 4 * (uint64_t) lay.n_tokens;
             reg_recv = 0;
         }
+
+        // pool buffers for the position classes of the stream regions: the
+        // unbuffered middle write needs the source buffer aligned to the
+        // file position, so a chunk at pos takes a buffer with
+        // base == pos (mod raw_A). The big regions claim the class budget
+        // first, they hold the bulk of the bytes; the small regions fill
+        // the leftover slots
+        raw_A = dst.raw_alignment();
+        if (raw_A > 1) {
+            std::vector<std::pair<uint64_t, uint64_t>> regions;
+            if (lay.n_tokens > 0) {
+                regions.emplace_back(data_base, 4 * (uint64_t) lay.n_tokens);
+            }
+            regions.emplace_back(data_base + 4 * (uint64_t) lay.n_tokens, 8); // n_stream + cell_count
+            regions.emplace_back(meta_base, (uint64_t) lay.C * lay.meta_size);
+            regions.emplace_back(desc_base, llama_seq_diff_desc_size(lay.layers, lay.v_trans));
+            for (uint32_t li = 0; li < (uint32_t) lay.layers.size(); ++li) {
+                const auto & l = lay.layers[li];
+                for (const auto & r : lay.ranges) {
+                    regions.emplace_back(k_layer_off(li) + (uint64_t) r.first * l.k_row,
+                                         (uint64_t) (r.second - r.first) * l.k_row);
+                    if (!l.has_v) {
+                        continue;
+                    }
+                    if (lay.v_trans) {
+                        for (uint32_t j = 0; j < l.n_embd_v_gqa; ++j) {
+                            regions.emplace_back(
+                                v_layer_off(li) + ((uint64_t) r.first + (uint64_t) j * lay.C) * l.v_el,
+                                (uint64_t) (r.second - r.first) * l.v_el);
+                        }
+                    } else {
+                        regions.emplace_back(v_layer_off(li) + (uint64_t) r.first * l.v_row,
+                                             (uint64_t) (r.second - r.first) * l.v_row);
+                    }
+                }
+            }
+            if (lay.recr) {
+                regions.emplace_back(recr_base, lay.recr->size());
+            }
+            std::set<size_t> classes;
+            auto add_classes = [this, &classes](const std::pair<uint64_t, uint64_t> & rg) {
+                for (uint64_t p = rg.first; p < rg.first + rg.second; p += this->chunk_size) {
+                    if (classes.size() >= N_POOL_CLASSES) {
+                        break;
+                    }
+                    classes.insert((size_t) (p % raw_A));
+                }
+            };
+            for (const auto & rg : regions) {
+                if (rg.second >= this->chunk_size) {
+                    add_classes(rg);
+                }
+            }
+            for (const auto & rg : regions) {
+                if (rg.second < this->chunk_size) {
+                    add_classes(rg);
+                }
+            }
+            for (size_t cls : classes) {
+                pool_class_t pc;
+                pc.cls = cls;
+                for (auto & b : pc.bufs) {
+                    // shift the A-aligned block into the class: the fill
+                    // origin is then aligned to every pos with pos % A == cls
+                    b.orig = buf_alloc(raw_A, this->chunk_size + raw_A);
+                    b.ptr  = b.orig + cls;
+                }
+                pool.push_back(pc);
+            }
+        }
     }
 
     ~llama_io_write_diff() {
         // the worker must be joined before its slot buffers go away
         aio.join();
         for (auto & sp : slots) {
-            delete[] sp;
+            delete[] sp.ptr;
+        }
+        for (auto & pc : pool) {
+            for (auto & b : pc.bufs) {
+                if (b.orig != nullptr) {
+                    buf_free(b.orig);
+                }
+            }
         }
         delete[] oldbuf;
     }
@@ -3810,7 +3895,7 @@ public:
             const size_t space = chunk_size - buf_used;
             if (buf_used == 0) {
                 buf_off = reg_off + reg_recv;
-                claim();
+                claim(buf_off);
             }
             const size_t take = std::min({size, space, (size_t) (reg_total - reg_recv)});
             GGML_ASSERT(take > 0);
@@ -3840,7 +3925,7 @@ public:
         }
         if (buf_used == 0) {
             buf_off = reg_off + reg_recv;
-            claim();
+            claim(buf_off);
         }
     }
 
@@ -3938,11 +4023,27 @@ private:
     seq_diff_hash_state hash;
     size_t   n_bytes_valid = 0;
 
-    // new-bytes chunk buffers, one per ring slot: a filled chunk stays in
-    // its slot until the disk-write worker has written it
-    std::array<uint8_t *, llama_io_write_prefetch::N_SLOTS> slots;
-    uint8_t * buf;       // current chunk buffer (one of slots[])
-    std::array<uint64_t, llama_io_write_prefetch::N_SLOTS> slot_hnd{}; // in-flight job per slot, 0 = free
+    // new-bytes chunk buffers: a filled chunk stays in its buffer until the
+    // disk-write worker has written it. The plain slots serve any position
+    // (the worker writes them buffered); the pool holds position-aligned
+    // buffers so the worker can issue the chunk's aligned middle through
+    // the unbuffered handle
+    struct chunk_buf_t {
+        uint8_t * orig = nullptr; // aligned allocation to free; null for the plain new[] slots
+        uint8_t * ptr  = nullptr; // fill origin
+    };
+    std::array<chunk_buf_t, llama_io_write_prefetch::N_SLOTS> slots;
+    uint8_t * buf;        // current chunk buffer
+    uint64_t * cur_hnd;   // in-flight job slot of the current buffer
+    std::array<uint64_t, llama_io_write_prefetch::N_SLOTS> slot_hnd{}; // per plain slot, 0 = free
+    struct pool_class_t {
+        size_t cls = 0;   // position class (pos % raw_A)
+        std::array<chunk_buf_t, 2> bufs;
+        std::array<uint64_t, 2>    hnd{0}; // 0 = free
+    };
+    static constexpr size_t N_POOL_CLASSES = 4; // pool budget (4 * 2 * chunk_size)
+    std::vector<pool_class_t> pool;
+    size_t raw_A = 1;    // sector alignment of the unbuffered write handle (1 = none)
     uint64_t n_chunks_done = 0; // completed chunks; the current chunk index
     uint8_t * oldbuf;    // all-zero block; fresh-file chunks are compared
                         // against its per-length hash, not its bytes
@@ -3950,6 +4051,21 @@ private:
     size_t   buf_used = 0;
     uint64_t buf_off  = 0; // file offset where buf[0] lands
     size_t   t_get_us = 0; // cumulative tensor_get time (producer)
+
+    // platform-aligned allocation for the pool buffers
+#if defined(_WIN32)
+    static uint8_t * buf_alloc(size_t align, size_t size) { return (uint8_t *) _aligned_malloc(size, align); }
+    static void      buf_free(uint8_t * p) { _aligned_free(p); }
+#else
+    static uint8_t * buf_alloc(size_t align, size_t size) {
+        void * p = nullptr;
+        if (posix_memalign(&p, align, size) != 0) {
+            throw std::bad_alloc();
+        }
+        return (uint8_t *) p;
+    }
+    static void      buf_free(uint8_t * p) { std::free(p); }
+#endif
 
     // the new chunk table, in stream order, written into the header
     std::vector<std::array<uint64_t, 3>> table;
@@ -3979,10 +4095,10 @@ private:
         while (done < size) {
             const size_t take = std::min(chunk_size, size - done);
             GGML_ASSERT(take > 0 && take <= chunk_size);
-            claim();
+            buf_off = file_off + done;
+            claim(buf_off);
             memcpy(buf, d + done, take);
             buf_used = take;
-            buf_off  = file_off + done;
             flush_chunk();
             done += take;
         }
@@ -4044,19 +4160,60 @@ private:
 
     uint64_t rec_len = 0;
 
-    // point buf at the current chunk's ring slot; when the slot holds an
-    // in-flight job of a previous chunk, wait for the worker to finish it
-    // before the buffer is reused
-    void claim() {
-        const size_t i = (size_t) (n_chunks_done % llama_io_write_prefetch::N_SLOTS);
-        if (buf != slots[i]) {
-            const uint64_t h = slot_hnd[i];
-            if (h != 0) {
-                aio.wait_ready(h);
+    // point buf at the chunk's buffer: the pool class of pos (base == pos
+    // mod raw_A) lets the worker issue the aligned middle unbuffered, the
+    // plain round-robin slot otherwise (buffered write); when the buffer
+    // still holds an in-flight job, wait for the worker (it finishes jobs
+    // in push order)
+    void claim(uint64_t pos) {
+        uint64_t * hnd = nullptr;
+        if (raw_A > 1) {
+            const size_t cls = (size_t) (pos % raw_A);
+            for (auto & pc : pool) {
+                if (pc.cls != cls) {
+                    continue;
+                }
+                int free_j = -1;
+                for (size_t j = 0; j < pc.hnd.size(); ++j) {
+                    if (pc.hnd[j] == 0) {
+                        free_j = (int) j;
+                        break;
+                    }
+                }
+                if (free_j < 0) {
+                    uint64_t oldest = UINT64_MAX;
+                    for (const uint64_t h : pc.hnd) {
+                        if (h != 0 && h < oldest) {
+                            oldest = h;
+                        }
+                    }
+                    aio.wait_ready(oldest);
+                    for (size_t j = 0; j < pc.hnd.size(); ++j) {
+                        if (pc.hnd[j] != 0 && pc.hnd[j] <= oldest) {
+                            free_j = (int) j;
+                            break;
+                        }
+                    }
+                }
+                pc.hnd[free_j] = 0;
+                buf = pc.bufs[free_j].ptr;
+                hnd = &pc.hnd[free_j];
+                break;
             }
-            slot_hnd[i] = 0;
-            buf = slots[i];
         }
+        if (hnd == nullptr) {
+            const size_t i = (size_t) (n_chunks_done % llama_io_write_prefetch::N_SLOTS);
+            if (buf != slots[i].ptr) {
+                const uint64_t h = slot_hnd[i];
+                if (h != 0) {
+                    aio.wait_ready(h);
+                }
+                slot_hnd[i] = 0;
+                buf = slots[i].ptr;
+            }
+            hnd = &slot_hnd[i];
+        }
+        cur_hnd = hnd;
         GGML_ASSERT(buf_used == 0);
     }
 
@@ -4099,9 +4256,7 @@ private:
             dirty = (h != h_zero);
         }
         if (dirty) {
-            const size_t i = (size_t) (n_chunks_done % llama_io_write_prefetch::N_SLOTS);
-            GGML_ASSERT(buf == slots[i]);
-            slot_hnd[i] = aio.push(buf_off, buf_used, buf);
+            *cur_hnd = aio.push(buf_off, buf_used, buf);
             n_bytes_written += buf_used;
         }
         n_chunks_done++;
@@ -5338,6 +5493,11 @@ bool llama_context::state_seq_save_file_diff(
         LLAMA_LOG_ERROR("%s: cannot resize '%s' to %llu bytes\n", __func__, filepath, (unsigned long long) file_size);
         return false;
     }
+    // the sector-aligned middles of the data chunks go through an unbuffered
+    // handle so the big writes bypass the file cache; the unaligned head/tail,
+    // the header and the chunk table stay on the buffered one (open fails
+    // silently back to buffered I/O)
+    file->open_raw_write();
 
     const int64_t t_save_open = ggml_time_us();
 

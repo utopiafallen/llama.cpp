@@ -261,6 +261,12 @@ private:
 // wait_ready stall is bounded by the worker's per-item write time, since
 // the caller is at most N_SLOTS items ahead
 //
+// When the file was opened with open_raw_write(), each item is split
+// into its sector-aligned middle (written through the unbuffered
+// handle) and its unaligned head/tail (written buffered); the split is
+// only taken when the item's source buffer is aligned to the position,
+// which the caller arranges for the big chunks
+//
 // LLAMA_SLOT_SAVE_PREFETCH=0 disables the pipeline (synchronous writes)
 class llama_io_write_prefetch {
 public:
@@ -314,4 +320,8 @@ private:
 
     void finish_impl(bool propagate);
     void worker_loop();
+
+    // write one item to the file, splitting off the sector-aligned middle
+    // for the unbuffered handle when the source buffer is position-aligned
+    void write_item(uint64_t pos, size_t size, const uint8_t * src);
 };
