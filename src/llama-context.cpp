@@ -4210,18 +4210,65 @@ public:
         }
     }
 
+    // advance the section/chunk state so buf has free space: a finished
+    // section (or a full chunk) is flushed, the next chunk is claimed
+    // (which may wait for the disk worker)
+    void roll() {
+        GGML_ASSERT(s != sec::META && s != sec::END);
+        if (reg_recv >= reg_total) {
+            advance();
+            flush_chunk();
+        }
+        if (buf_used == chunk_size) {
+            flush_chunk();
+        }
+        if (buf_used == 0) {
+            buf_off = reg_off + reg_recv;
+            claim();
+        }
+    }
+
+    // like write(), but the tensor bytes are fetched directly into the
+    // chunk buffer (no temp copy): the direct part is row-multiple so the
+    // backend's row-local swizzle stays valid, and any row-straddling
+    // remainder goes through write() (whose route() rolls the chunk)
     void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
         if (size == 0) {
             return;
         }
         GGML_ASSERT(tensor != nullptr);
         GGML_ASSERT(offset + size <= (size_t) ggml_nelements(tensor) * ggml_type_size(tensor->type));
-        temp_buffer.resize(size);
-        const int64_t t0 = ggml_time_us();
-        ggml_backend_tensor_get(tensor, temp_buffer.data(), offset, size);
-        t_get_us += (size_t) (ggml_time_us() - t0);
-        GGML_ASSERT(temp_buffer.size() == size);
-        write(temp_buffer.data(), temp_buffer.size());
+        const size_t row = ggml_row_size(tensor->type, tensor->ne[0]);
+        size_t done = 0;
+        while (done < size) {
+            roll();
+            const size_t space = chunk_size - buf_used;
+            const size_t avail = std::min(size - done, (size_t) (reg_total - reg_recv));
+            if (avail == 0) {
+                throw std::runtime_error("seq save diff: write_tensor past the section end");
+            }
+            const size_t n = std::min(avail, (space / row) * row);
+            if (n > 0) {
+                const int64_t t0 = ggml_time_us();
+                ggml_backend_tensor_get(tensor, buf + buf_used, offset + done, n);
+                t_get_us += (size_t) (ggml_time_us() - t0);
+                hash.update(buf + buf_used, n);
+                n_bytes_valid += n;
+                buf_used += n;
+                reg_recv += n;
+                done += n;
+            }
+            if (done < size) {
+                // at most one row, possibly straddling the chunk boundary
+                const size_t n2 = std::min({ size - done, (size_t) (reg_total - reg_recv), row });
+                temp_buffer.resize(n2);
+                const int64_t t0 = ggml_time_us();
+                ggml_backend_tensor_get(tensor, temp_buffer.data(), offset + done, n2);
+                t_get_us += (size_t) (ggml_time_us() - t0);
+                write(temp_buffer.data(), n2);
+                done += n2;
+            }
+        }
     }
 
     size_t n_bytes() override {
@@ -5611,7 +5658,6 @@ bool llama_context::state_seq_save_file_diff(
     bool can_diff = false;
     uint64_t old_file_size = 0;
     uint64_t old_hash = 0;
-    uint32_t old_C = 0;
     uint32_t old_n = 0;
     std::vector<std::array<uint64_t, 3>> old_table;
     {
@@ -5633,7 +5679,6 @@ bool llama_context::state_seq_save_file_diff(
                     fread(&c, 4, 1, fp) == 1 && fread(&nu, 4, 1, fp) == 1) {
                     old_file_size = fs;
                     old_hash = h;
-                    old_C = c;
                     old_n = nu;
                     can_diff = (c == C) && (fs == file_size);
                     if (can_diff) {
