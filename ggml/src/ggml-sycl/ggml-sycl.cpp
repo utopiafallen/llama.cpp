@@ -863,6 +863,10 @@ struct ggml_backend_sycl_buffer_context {
     host_staging staging;
     // pinned block for get_tensor, one slot per download worker
     char * download_staging = nullptr;
+    // guards the lazy init and reuse of download_staging: concurrent
+    // get_tensor calls (e.g. from multiple save/worker threads) must not
+    // share the staging slices
+    std::mutex download_mtx;
     bool is_usm_system;
 
     ggml_backend_sycl_buffer_context(int device, void * dev_ptr, queue_ptr stream, bool is_usm_system) :
@@ -1236,6 +1240,9 @@ static bool ggml_sycl_buffer_download_staged(ggml_backend_sycl_buffer_context * 
     if (size < min_size) {
         return false;
     }
+    // concurrent staged downloads share the staging slices, so serialize
+    // the whole download
+    std::lock_guard<std::mutex> lk(ctx->download_mtx);
     sycl::queue & q = *ctx->stream;
     if (ctx->download_staging == nullptr) {
         ctx->download_staging = (char *) sycl::malloc_host(n_max * chunk, q);
