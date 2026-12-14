@@ -3716,16 +3716,14 @@ public:
 
     llama_io_write_diff(
             struct llama_file & dst,
-            struct llama_file * old,
             const layout &      lay,
             size_t              chunk_size)
         : dst(dst)
-        , old(old)
         , lay(lay)
         , chunk_size(chunk_size)
-        , old_size(old ? old->size() : 0)
         , aio(dst)
         , oldbuf(new uint8_t[chunk_size]) {
+        memset(oldbuf, 0, chunk_size);
         for (auto & sp : slots) {
             sp = new uint8_t[chunk_size];
         }
@@ -3877,10 +3875,8 @@ private:
     enum class sec { TOKENS, NSTREAM, CCOUNT, META, DESC, KD, VD, RCR, END };
 
     struct llama_file & dst;
-    struct llama_file * old;   // existing file to diff against, or nullptr
     const layout & lay;
     size_t chunk_size;
-    size_t old_size;
 
     // the disk-write worker: dirty chunk jobs are pushed from the producer
     // thread and written in stream order, overlapping the tensor_get + hash
@@ -3901,7 +3897,9 @@ private:
     uint8_t * buf;       // current chunk buffer (one of slots[])
     std::array<uint64_t, llama_io_write_prefetch::N_SLOTS> slot_hnd{}; // in-flight job per slot, 0 = free
     uint64_t n_chunks_done = 0; // completed chunks; the current chunk index
-    uint8_t * oldbuf;    // old-bytes compare buffer
+    uint8_t * oldbuf;    // all-zero block; fresh-file chunks are compared
+                        // against its per-length hash, not its bytes
+    std::vector<std::pair<uint32_t, uint64_t>> zero_hash; // (chunk len, hash)
     size_t   buf_used = 0;
     uint64_t buf_off  = 0; // file offset where buf[0] lands
     size_t   t_get_us = 0; // cumulative tensor_get time (producer)
@@ -4016,10 +4014,14 @@ private:
     }
 
     // diff buf[0..buf_used) against the old file at buf_off. A chunk table
-    // entry with a matching (file_off, len) and an equal hash skips the old
-    // read entirely; without a matching entry the old bytes are read and
-    // compared. A dirty chunk is pushed to the disk-write worker, which
-    // writes it while the producer hashes the next chunks
+    // entry with a matching (file_off, len) and an equal hash skips the
+    // write. Without a matching entry the file is fresh: diff eligibility
+    // requires the same layout, so the old table always covers the stream
+    // when it exists - a missing entry means no old file, and the missing
+    // bytes are zero (the file is pre-allocated), so the chunk is new iff
+    // it differs from the all-zero block; decided by hash, no byte compare.
+    // A dirty chunk is pushed to the disk-write worker, which writes it
+    // while the producer hashes the next chunks
     void flush_chunk() {
         if (buf_used == 0) {
             return;
@@ -4033,19 +4035,21 @@ private:
                 break;
             }
         }
-        if (dirty) {
-            // no matching old entry (no old file, or shifted boundaries):
-            // old bytes past the old file size are treated as zeros, so the
-            // comparison buffer is pre-zeroed and only the overlap is read
-            GGML_ASSERT(buf_used > 0 && buf_used <= chunk_size);
-            memset(oldbuf, 0, buf_used);
-            if (old != nullptr && buf_off < old_size) {
-                const size_t n_overlap = std::min(buf_used, old_size - buf_off);
-                GGML_ASSERT(n_overlap <= chunk_size);
-                old->seek(buf_off, SEEK_SET);
-                old->read_raw(oldbuf, n_overlap);
+        if (dirty && lay.old_table.empty()) {
+            bool found = false;
+            uint64_t h_zero = 0;
+            for (const auto & z : zero_hash) {
+                if (z.first == buf_used) {
+                    h_zero = z.second;
+                    found = true;
+                    break;
+                }
             }
-            dirty = (memcmp(oldbuf, buf, buf_used) != 0);
+            if (!found) {
+                h_zero = XXH3_64bits(oldbuf, buf_used);
+                zero_hash.push_back({ (uint32_t) buf_used, h_zero });
+            }
+            dirty = (h != h_zero);
         }
         if (dirty) {
             const size_t i = (size_t) (n_chunks_done % llama_io_write_prefetch::N_SLOTS);
@@ -5290,10 +5294,6 @@ bool llama_context::state_seq_save_file_diff(
         return false;
     }
 
-    std::unique_ptr<struct llama_file> of;
-    if (can_diff) {
-        of = std::make_unique<struct llama_file>(filepath, "rb");
-    }
     const int64_t t_save_open = ggml_time_us();
 
     llama_io_write_diff::layout iolay;
@@ -5309,7 +5309,7 @@ bool llama_context::state_seq_save_file_diff(
     iolay.recr = recr_lay;
     iolay.old_table = std::move(old_table);
 
-    llama_io_write_diff io(*file, of.get(), iolay, LLAMA_SEQ_SAVE_DIFF_CHUNK_SIZE);
+    llama_io_write_diff io(*file, iolay, LLAMA_SEQ_SAVE_DIFF_CHUNK_SIZE);
     io.write(tokens, sizeof(llama_token) * n);
     state_seq_write_data(io, seq_id, 0);
     // finalize flushes the trailing chunk, which may enqueue one last job:
