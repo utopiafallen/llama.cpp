@@ -1291,14 +1291,54 @@ static void ggml_backend_sycl_buffer_get_tensor(ggml_backend_buffer_t buffer,
     auto stream = dpct::dev_mgr::instance().get_device(ctx->device).default_queue();
 
     // SoA q8_0 KV: hand the state layer canonical AoS bytes (inverse of set_tensor).
+    // Same pattern as the staged download: row-aligned slices of up to 1 MB
+    // into the pinned staging slots, workers pull slices off an atomic
+    // counter; the row-local swizzle of a slice overlaps the device copies
+    // of the slices after it
     if (sycl_kv_is_q8_0_soa(tensor)) {
         const size_t row = ggml_row_size(tensor->type, ggml_sycl_root_tensor(tensor)->ne[0]);
         GGML_ASSERT(row % sycl_kv_q8_seg_bytes == 0 && offset % row == 0 && size % row == 0);
-        std::vector<uint8_t> tmp(size);
-        SYCL_CHECK(CHECK_TRY_ERROR(
-            stream.memcpy(tmp.data(), (const char *)tensor->data + offset, size)
-                .wait()));
-        sycl_kv_q8_swizzle(tmp.data(), (uint8_t *) data, size / row, row, /*src_is_soa=*/true);
+        const char * src = (const char *) tensor->data + offset;
+        // largest row multiple at or below 1 MB, so every slice boundary is
+        // a row boundary and the swizzle stays slice-local; 0 means row > 1 MB
+        const size_t slice = ((size_t) 1 << 20) / row * row;
+        sycl::queue & q = *ctx->stream;
+        // concurrent callers share the staging slots, so serialize (same as
+        // the staged download); keep the same allocation size as there
+        std::lock_guard<std::mutex> lk(ctx->download_mtx);
+        if (ctx->download_staging == nullptr) {
+            ctx->download_staging = (char *) sycl::malloc_host(4 * (size_t) (1 << 20), q);
+        }
+        if (slice == 0 || ctx->download_staging == nullptr) {
+            // fall back to the unparallelized path
+            std::vector<uint8_t> tmp(size);
+            SYCL_CHECK(CHECK_TRY_ERROR(
+                q.memcpy(tmp.data(), src, size)
+                    .wait()));
+            sycl_kv_q8_swizzle(tmp.data(), (uint8_t *) data, size / row, row, /*src_is_soa=*/true);
+            return;
+        }
+        const size_t n_sl   = (size + slice - 1) / slice;
+        const size_t n_work = std::min<size_t>(4, n_sl);
+        std::atomic<size_t> next{ 0 };
+        auto work = [&](size_t w) {
+            char * stage = ctx->download_staging + w * ((size_t) 1 << 20);
+            for (size_t i = next++; i < n_sl; i = next++) {
+                const size_t off = i * slice;
+                const size_t n   = std::min(slice, size - off);
+                sycl::event  ev  = q.memcpy(stage, src + off, n);
+                ev.wait_and_throw();
+                sycl_kv_q8_swizzle((const uint8_t *) stage, (uint8_t *) data + off, n / row, row, /*src_is_soa=*/true);
+            }
+        };
+        std::vector<std::thread> workers;
+        for (size_t w = 1; w < n_work; ++w) {
+            workers.emplace_back(work, w);
+        }
+        work(0);
+        for (auto & t : workers) {
+            t.join();
+        }
         return;
     }
 
