@@ -42,6 +42,16 @@ struct llama_file {
     void write_raw(const void * ptr, size_t len) const;
     void write_u32(uint32_t val) const;
 
+    // A second write-only handle opened with FILE_FLAG_NO_BUFFERING
+    // (Windows only): sector-aligned writes bypass the file cache and go
+    // straight to the device. Returns false when unsupported; the caller
+    // keeps using the buffered handle then.
+    bool open_raw_write();
+    bool has_raw_write() const;
+    size_t raw_alignment() const;
+    void seek_raw(size_t offset) const;
+    void write_raw_unbuffered(const void * ptr, size_t len) const;
+
     size_t read_alignment() const;
     const char * path() const;
     bool has_direct_io() const;

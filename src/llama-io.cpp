@@ -208,8 +208,7 @@ uint64_t llama_io_write_prefetch::push(uint64_t pos, size_t size, const uint8_t 
         // synchronous path: write inline and advance both cursors so the
         // wait_ready() contract stays valid
         const int64_t t0 = (int64_t) now_us();
-        f.seek(pos, SEEK_SET);
-        f.write_raw(src, size);
+        write_item(pos, size, src);
         t_write_us += (size_t) ((int64_t) now_us() - t0);
         head.store(item + 1, std::memory_order_relaxed);
         tail.store(item + 1, std::memory_order_relaxed);
@@ -272,8 +271,7 @@ void llama_io_write_prefetch::worker_loop() {
         const size_t s = (size_t) (head % N_SLOTS);
         const int64_t t0 = (int64_t) now_us();
         try {
-            f.seek((size_t) slots[s].pos, SEEK_SET);
-            f.write_raw(slots[s].src, slots[s].size);
+            write_item(slots[s].pos, slots[s].size, slots[s].src);
             t_write_us += (size_t) ((int64_t) now_us() - t0);
             // the caller sees the job done once it sees head (the caller
             // spin-waits on it, like the read prefetch)
@@ -284,4 +282,34 @@ void llama_io_write_prefetch::worker_loop() {
             return;
         }
     }
+}
+
+void llama_io_write_prefetch::write_item(uint64_t pos, size_t size, const uint8_t * src) {
+    // NO_BUFFERING I/O needs a sector-aligned position, length and source
+    // buffer; the unaligned head and tail of the data region go through the
+    // buffered handle and the aligned middle through the unbuffered one.
+    // The split is only taken when the source is aligned to the position
+    // (src - pos) % A == 0, which the caller arranges for the big chunks;
+    // everything else (plain slots, the unaligned tail of the file) is
+    // written fully buffered
+    const size_t A = f.raw_alignment();
+    if (A > 1 && ((uintptr_t) src % A) == (pos % A)) {
+        const uint64_t h = (A - pos % A) % A; // unaligned head length
+        const uint64_t raw_end = (pos + size) - (pos + size) % A;
+        if (raw_end > pos + h) {
+            if (h > 0) {
+                f.seek(pos, SEEK_SET);
+                f.write_raw(src, h);
+            }
+            f.seek_raw(pos + h);
+            f.write_raw_unbuffered(src + h, (size_t) (raw_end - pos - h));
+            if (raw_end < pos + size) {
+                f.seek(raw_end, SEEK_SET);
+                f.write_raw(src + (size_t) (raw_end - pos), (size_t) (pos + size - raw_end));
+            }
+            return;
+        }
+    }
+    f.seek(pos, SEEK_SET);
+    f.write_raw(src, size);
 }

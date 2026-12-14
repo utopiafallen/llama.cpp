@@ -68,6 +68,7 @@ struct llama_file::impl {
     // Keep the buffered handle as the logical cursor; the direct handle only issues aligned I/O.
     HANDLE fp_win32        = INVALID_HANDLE_VALUE;
     HANDLE fp_win32_direct = INVALID_HANDLE_VALUE;
+    HANDLE fp_win32_raw    = INVALID_HANDLE_VALUE; // write-only, FILE_FLAG_NO_BUFFERING
 
     std::string GetErrorMessageWin32(DWORD error_code) const {
         std::string ret;
@@ -99,6 +100,34 @@ struct llama_file::impl {
         }
     }
 
+    // the sector alignment FILE_FLAG_NO_BUFFERING I/O requires
+    static bool query_storage_alignment(HANDLE h, size_t & alignment, DWORD & error) {
+        error = ERROR_SUCCESS;
+#if defined(NTDDI_VERSION) && defined(NTDDI_WIN8) && (NTDDI_VERSION >= NTDDI_WIN8)
+        FILE_STORAGE_INFO storage_info{};
+        if (!GetFileInformationByHandleEx(
+                h, FileStorageInfo, &storage_info, static_cast<DWORD>(sizeof(storage_info)))) {
+            error = GetLastError();
+            return false;
+        }
+        alignment = std::max<size_t>({
+            static_cast<size_t>(storage_info.LogicalBytesPerSector),
+            static_cast<size_t>(storage_info.PhysicalBytesPerSectorForAtomicity),
+            static_cast<size_t>(storage_info.PhysicalBytesPerSectorForPerformance),
+            static_cast<size_t>(storage_info.FileSystemEffectivePhysicalBytesPerSectorForAtomicity)
+        });
+#else
+        error = ERROR_NOT_SUPPORTED;
+        return false;
+#endif
+        // Required for bit-mask rounding and aligned allocation schemes.
+        if (alignment <= 1 || (alignment & (alignment - 1)) != 0) {
+            error = ERROR_NOT_SUPPORTED;
+            return false;
+        }
+        return true;
+    }
+
     bool init_direct_io(DWORD& error) {
         error = ERROR_SUCCESS;
         alignment = 1;
@@ -114,45 +143,12 @@ struct llama_file::impl {
             return false;
         }
 
-        const bool ok = [&]() -> bool {
-#if defined(NTDDI_VERSION) && defined(NTDDI_WIN8) && (NTDDI_VERSION >= NTDDI_WIN8)
-            FILE_STORAGE_INFO storage_info{};
-            if (!GetFileInformationByHandleEx(
-                    fp_win32_direct,
-                    FileStorageInfo,
-                    &storage_info,
-                    static_cast<DWORD>(sizeof(storage_info)))) {
+        LARGE_INTEGER zero{};
+        if (!query_storage_alignment(fp_win32_direct, alignment, error) ||
+            !SetFilePointerEx(fp_win32_direct, zero, nullptr, FILE_BEGIN)) {
+            if (error == ERROR_SUCCESS) {
                 error = GetLastError();
-                return false;
             }
-
-            alignment = std::max<size_t>({
-                static_cast<size_t>(storage_info.LogicalBytesPerSector),
-                static_cast<size_t>(storage_info.PhysicalBytesPerSectorForAtomicity),
-                static_cast<size_t>(storage_info.PhysicalBytesPerSectorForPerformance),
-                static_cast<size_t>(storage_info.FileSystemEffectivePhysicalBytesPerSectorForAtomicity)
-            });
-#else
-            error = ERROR_NOT_SUPPORTED;
-            return false;
-#endif
-            // Required for bit-mask rounding and aligned allocation schemes.
-            if (alignment <= 1 || (alignment & (alignment - 1)) != 0) {
-                error = ERROR_NOT_SUPPORTED;
-                return false;
-            }
-
-            // ReOpenFile creates a distinct handle; explicitly start direct I/O at offset 0.
-            LARGE_INTEGER zero{};
-            if (!SetFilePointerEx(fp_win32_direct, zero, nullptr, FILE_BEGIN)) {
-                error = GetLastError();
-                return false;
-            }
-
-            return true;
-        }();
-
-        if (!ok) {
             CloseHandle(fp_win32_direct);
             fp_win32_direct = INVALID_HANDLE_VALUE;
             alignment = 1;
@@ -161,6 +157,36 @@ struct llama_file::impl {
 
         LLAMA_LOG_INFO("%s: file '%s' opened with unbuffered I/O (alignment: %zu bytes)\n",
                        __func__, fname.c_str(), alignment);
+        return true;
+    }
+
+    bool init_raw_write(DWORD & error) {
+        error = ERROR_SUCCESS;
+        alignment = 1;
+
+        fp_win32_raw = ReOpenFile(
+            fp_win32,
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_FLAG_NO_BUFFERING);
+
+        if (fp_win32_raw == INVALID_HANDLE_VALUE) {
+            error = GetLastError();
+            return false;
+        }
+
+        LARGE_INTEGER zero{};
+        if (!query_storage_alignment(fp_win32_raw, alignment, error) ||
+            !SetFilePointerEx(fp_win32_raw, zero, nullptr, FILE_BEGIN)) {
+            if (error == ERROR_SUCCESS) {
+                error = GetLastError();
+            }
+            CloseHandle(fp_win32_raw);
+            fp_win32_raw = INVALID_HANDLE_VALUE;
+            alignment = 1;
+            return false;
+        }
+
         return true;
     }
 
@@ -390,9 +416,41 @@ struct llama_file::impl {
         return fp_win32_direct != INVALID_HANDLE_VALUE && alignment > 1;
     }
 
+    bool has_raw_write() const {
+        return fp_win32_raw != INVALID_HANDLE_VALUE;
+    }
+
+    size_t raw_alignment() const {
+        return has_raw_write() ? alignment : 1;
+    }
+
+    void seek_raw(size_t offset) const {
+        LARGE_INTEGER li;
+        li.QuadPart = (LONGLONG) offset;
+        if (!SetFilePointerEx(fp_win32_raw, li, NULL, FILE_BEGIN)) {
+            throw std::runtime_error(format("seek error: %s", GetErrorMessageWin32(GetLastError()).c_str()));
+        }
+    }
+
+    void write_raw_unbuffered(const void * ptr, size_t len) const {
+        size_t bytes_written = 0;
+        while (bytes_written < len) {
+            const size_t to_write = std::min(len - bytes_written, (size_t) MAXDWORD);
+            DWORD written = 0;
+            if (!WriteFile(fp_win32_raw, (const char *) ptr + bytes_written, (DWORD) to_write, &written, NULL) ||
+                (size_t) written != to_write) {
+                throw std::runtime_error(format("raw write error: %s", GetErrorMessageWin32(GetLastError()).c_str()));
+            }
+            bytes_written += written;
+        }
+    }
+
     ~impl() {
         if (fp_win32_direct != INVALID_HANDLE_VALUE) {
             CloseHandle(fp_win32_direct);
+        }
+        if (fp_win32_raw != INVALID_HANDLE_VALUE) {
+            CloseHandle(fp_win32_raw);
         }
         if (fp && owns_fp) {
             std::fclose(fp);
@@ -618,6 +676,12 @@ struct llama_file::impl {
         return fd != -1 && alignment > 1;
     }
 
+    // unbuffered writes are a Windows path; other platforms stay buffered
+    bool has_raw_write() const { return false; }
+    size_t raw_alignment() const { return 1; }
+    void seek_raw(size_t) const {}
+    void write_raw_unbuffered(const void *, size_t) const {}
+
     ~impl() {
         if (fd != -1) {
             close(fd);
@@ -727,6 +791,28 @@ uint32_t llama_file::read_u32() { return pimpl->read_u32(); }
 
 void llama_file::write_raw(const void * ptr, size_t len) const { pimpl->write_raw(ptr, len); }
 void llama_file::write_u32(uint32_t val) const { pimpl->write_u32(val); }
+
+bool llama_file::open_raw_write() {
+#if defined(_WIN32)
+    DWORD error = ERROR_SUCCESS;
+    pimpl->init_raw_write(error);
+    if (!pimpl->has_raw_write()) {
+        LLAMA_LOG_WARN("Failed to open file '%s' for unbuffered writes: %s. Falling back to buffered I/O\n",
+                       pimpl->fname.c_str(), pimpl->GetErrorMessageWin32(error).c_str());
+        return false;
+    }
+    LLAMA_LOG_INFO("%s: file '%s' opened with unbuffered writes (alignment: %zu bytes)\n",
+                   __func__, pimpl->fname.c_str(), pimpl->raw_alignment());
+    return true;
+#else
+    (void) this;
+    return false;
+#endif
+}
+bool llama_file::has_raw_write() const { return pimpl->has_raw_write(); }
+size_t llama_file::raw_alignment() const { return pimpl->raw_alignment(); }
+void llama_file::seek_raw(size_t offset) const { pimpl->seek_raw(offset); }
+void llama_file::write_raw_unbuffered(const void * ptr, size_t len) const { pimpl->write_raw_unbuffered(ptr, len); }
 
 // llama_mmap
 
