@@ -228,12 +228,11 @@ uint64_t llama_io_write_prefetch::push(uint64_t pos, size_t size, const uint8_t 
 
 void llama_io_write_prefetch::wait_ready(uint64_t handle) {
     // head counts done items; item handle is done at head == handle+1
-    std::unique_lock<std::mutex> lk(wait_mtx);
-    wait_cv.wait(lk, [&] {
-        return failed.load(std::memory_order_acquire) || head.load(std::memory_order_acquire) > handle;
-    });
-    if (failed.load(std::memory_order_acquire)) {
-        std::rethrow_exception(eptr);
+    for (;head <= handle;) {
+        if (failed) {
+            std::rethrow_exception(eptr);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(0));
     }
 }
 
@@ -276,18 +275,12 @@ void llama_io_write_prefetch::worker_loop() {
             f.seek((size_t) slots[s].pos, SEEK_SET);
             f.write_raw(slots[s].src, slots[s].size);
             t_write_us += (size_t) ((int64_t) now_us() - t0);
-            {
-                std::lock_guard<std::mutex> lk(wait_mtx);
-                head++; // the caller sees the job done once it sees head
-            }
-            wait_cv.notify_all();
+            // the caller sees the job done once it sees head (the caller
+            // spin-waits on it, like the read prefetch)
+            head++;
         } catch (...) {
             eptr = std::current_exception();
-            {
-                std::lock_guard<std::mutex> lk(wait_mtx);
-                failed = true;
-            }
-            wait_cv.notify_all();
+            failed = true;
             return;
         }
     }
