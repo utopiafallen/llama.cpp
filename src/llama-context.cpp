@@ -3983,7 +3983,7 @@ private:
             if (rec_len > 0 && rec_stage.size() == rec_len) {
                 GGML_ASSERT(meta_rec_idx < valid_cells.size());
                 const uint32_t cell = valid_cells[meta_rec_idx];
-                GGML_ASSERT(cell < lay.n_used);
+                GGML_ASSERT(cell < lay.C);
                 GGML_ASSERT((size_t) cell * lay.meta_size + rec_len <= meta_region.size());
                 memcpy(meta_region.data() + (size_t) cell * lay.meta_size, rec_stage.data(), rec_len);
                 rec_stage.clear();
@@ -4125,7 +4125,10 @@ private:
                 reg_total = 0;
                 break;
             }
-            meta_region.assign((size_t) lay.n_used * lay.meta_size, 0);
+            // C slots, not n_used: records are placed at the global cell
+            // index, which is < n_used only when the valid cells are
+            // compact from 0 (another slot holding cells shifts them)
+            meta_region.assign((size_t) lay.C * lay.meta_size, 0);
             valid_cells.clear();
             valid_cells.reserve((size_t) n_valid);
             for (const auto & r : lay.ranges) {
@@ -5010,7 +5013,11 @@ size_t llama_context::state_seq_load_file_diff(
     }
 
     // the overlap rule: restore the cells that fit the runtime capacity
-    const uint32_t read_count = std::min<uint32_t>(cell_count, C_rt);
+    // full reads scan all C meta slots: valid cells need not be compact
+    // from 0 (another slot's cells shift the global indices)
+    const uint32_t read_count = (C_rt >= cell_count)
+        ? std::min<uint32_t>(C, C_rt)
+        : C_rt;
 
     const uint32_t valid = cell_count == 0 ? 0 :
         kvc->state_load_v5(file, seq_id, C, data_base, read_count, cell_count, &hstate);
