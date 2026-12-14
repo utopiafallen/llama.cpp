@@ -3,13 +3,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <functional>
-#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -255,11 +254,12 @@ private:
 //     N_SLOTS items before consuming (a claim that waited for space would
 //     wait on itself)
 //
-// The worker's idle wait spin-waits with short sleeps on the atomic
-// cursors; each cursor transition (release store by the writer, acquire
-// load by the reader) publishes the slot descriptor to the other thread.
-// wait_ready() blocks on a condition variable instead of spinning, so a
-// caller stalled on a full ring does not burn a core.
+// The worker's idle wait and wait_ready() both spin-wait with short
+// sleeps on the atomic cursors (same protocol as the read prefetch); each
+// cursor transition (release store by the writer, acquire load by the
+// reader) publishes the slot descriptor to the other thread. A
+// wait_ready stall is bounded by the worker's per-item write time, since
+// the caller is at most N_SLOTS items ahead
 //
 // LLAMA_SLOT_SAVE_PREFETCH=0 disables the pipeline (synchronous writes)
 class llama_io_write_prefetch {
@@ -309,11 +309,6 @@ private:
     slot_t slots[N_SLOTS];
     std::exception_ptr eptr; // written by the worker, read once failed is set
     std::thread worker;
-
-    // pairs with wait_cv: head/failed move under wait_mtx so a waiter
-    // cannot miss the transition between its check and its block
-    std::mutex wait_mtx;
-    std::condition_variable wait_cv;
 
     size_t t_write_us = 0; // worker only
 
