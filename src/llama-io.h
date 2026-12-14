@@ -255,10 +255,11 @@ private:
 //     N_SLOTS items before consuming (a claim that waited for space would
 //     wait on itself)
 //
-// There are no locks or condvars: both threads spin-wait with short sleeps
-// on the atomic cursors, and each cursor transition (release store by the
-// writer, acquire load by the reader) publishes the slot descriptor to the
-// other thread.
+// The worker's idle wait spin-waits with short sleeps on the atomic
+// cursors; each cursor transition (release store by the writer, acquire
+// load by the reader) publishes the slot descriptor to the other thread.
+// wait_ready() blocks on a condition variable instead of spinning, so a
+// caller stalled on a full ring does not burn a core.
 //
 // LLAMA_SLOT_SAVE_PREFETCH=0 disables the pipeline (synchronous writes)
 class llama_io_write_prefetch {
@@ -276,7 +277,7 @@ public:
     // until the write is consumed; returns the work handle
     uint64_t push(uint64_t pos, size_t size, const uint8_t * src);
 
-    // spin until the claimed write has reached the file
+    // block until the claimed write has reached the file
     void wait_ready(uint64_t handle);
 
     // stop the worker after it has drained the claimed items, join it and
@@ -308,6 +309,11 @@ private:
     slot_t slots[N_SLOTS];
     std::exception_ptr eptr; // written by the worker, read once failed is set
     std::thread worker;
+
+    // pairs with wait_cv: head/failed move under wait_mtx so a waiter
+    // cannot miss the transition between its check and its block
+    std::mutex wait_mtx;
+    std::condition_variable wait_cv;
 
     size_t t_write_us = 0; // worker only
 
