@@ -3078,7 +3078,10 @@ uint32_t llama_kv_cache::state_load_v5(
         return 0;
     }
 
-    if (read_count == cell_count && valid_count != cell_count) {
+    // a full read must restore every saved cell; read_count scans all C
+    // meta slots, so it can exceed cell_count when the valid cells are not
+    // compact from 0
+    if (read_count >= cell_count && valid_count != cell_count) {
         // full read: the valid cell count must match the file header
         // (a partial read restores only the overlap, the hash is not verified)
         return 0;
