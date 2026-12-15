@@ -52,6 +52,19 @@ struct llama_file {
     void seek_raw(size_t offset) const;
     void write_raw_unbuffered(const void * ptr, size_t len) const;
 
+    // The unbuffered read handle (FILE_FLAG_NO_BUFFERING on Windows,
+    // O_DIRECT on Linux), opened on demand for the restore data phase so
+    // the other readers of the same file keep the buffered handle.
+    // open_direct_read() returns false when unsupported;
+    // close_direct_read() gives the file back to the buffered handle.
+    bool open_direct_read();
+    void close_direct_read();
+    // read the sector-aligned range covering [pos, pos+len) into an
+    // aligned buffer of at least aligned_size(pos, len) bytes; the data
+    // starts at buf + (pos - aligned_down(pos, A)); the buffered handle
+    // is left untouched. Throws when the handle is not open
+    void read_unbuffered_range(uint64_t pos, size_t len, uint8_t * buf) const;
+
     size_t read_alignment() const;
     const char * path() const;
     bool has_direct_io() const;

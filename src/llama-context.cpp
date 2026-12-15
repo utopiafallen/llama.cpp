@@ -5637,12 +5637,14 @@ size_t llama_context::state_seq_load_file_diff(
     const int64_t t_load_rcr = ggml_time_us();
 
     // the hash covers the whole canonical stream; it can only be checked
-    // when every saved cell was restored (an overlap-only load is partial)
-    if (read_count == cell_count) {
+    // when every saved cell was restored, i.e. the full meta region
+    // [0, C) was scanned (read_count == C); an overlap-only load hashes a
+    // strict prefix of the stream and the check must be discarded
+    if (read_count == C) {
         const uint64_t hash = hstate.final();
         if (hash != used_hash) {
-            // the file is a partially written (crashed) save: discard the
-            // restored cells and treat it as a cache miss
+            // the file is a partially written (crashed) save or a bad read:
+            // discard the restored cells and treat it as a cache miss
             memory->seq_rm(seq_id, -1, -1);
             LLAMA_LOG_ERROR("%s: used_hash mismatch (0x%016llx != 0x%016llx) - corrupt or partially written file\n",
                     __func__, (unsigned long long) hash, (unsigned long long) used_hash);
@@ -5650,7 +5652,7 @@ size_t llama_context::state_seq_load_file_diff(
         }
     } else {
         LLAMA_LOG_WARN("%s: restoring overlap only: %u of %u cells (runtime capacity %u < saved %u); hash not verified\n",
-                __func__, valid, cell_count, C_rt, cell_count);
+                __func__, valid, cell_count, C_rt, C);
     }
     const int64_t t_load_end = ggml_time_us();
     LLAMA_LOG_INFO("%s: seq %d diff load: verify=%6.1f | read=%7.1f | rcr=%5.1f | hashcheck=%4.1f ms | %zu B | cells %u/%u\n",
