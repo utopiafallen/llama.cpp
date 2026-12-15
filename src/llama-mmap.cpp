@@ -160,6 +160,55 @@ struct llama_file::impl {
         return true;
     }
 
+    bool open_direct_read() {
+        if (fp_win32_direct != INVALID_HANDLE_VALUE) {
+            return true;
+        }
+        DWORD error = ERROR_SUCCESS;
+        if (!init_direct_io(error)) {
+            LLAMA_LOG_WARN("%s: file '%s' cannot open the unbuffered read handle: %s, staying buffered\n",
+                           __func__, fname.c_str(), GetErrorMessageWin32(error).c_str());
+            return false;
+        }
+        return true;
+    }
+
+    void close_direct_read() {
+        if (fp_win32_direct != INVALID_HANDLE_VALUE) {
+            CloseHandle(fp_win32_direct);
+            fp_win32_direct = INVALID_HANDLE_VALUE;
+            alignment = 1;
+        }
+    }
+
+    void read_unbuffered_range(uint64_t pos, size_t len, uint8_t * buf) const {
+        if (fp_win32_direct == INVALID_HANDLE_VALUE) {
+            throw std::runtime_error("unbuffered read range requested without the unbuffered handle");
+        }
+        const size_t A = alignment;
+        const uint64_t a_off = pos & ~(uint64_t) (A - 1);
+        const uint64_t a_end = (pos + len + (uint64_t) (A - 1)) & ~(uint64_t) (A - 1);
+        const size_t a_len = (size_t) (a_end - a_off);
+        if (((uintptr_t) buf & (uintptr_t) (A - 1)) != 0) {
+            throw std::runtime_error("unbuffered read range into an unaligned buffer");
+        }
+        LARGE_INTEGER li;
+        li.QuadPart = (LONGLONG) a_off;
+        if (!SetFilePointerEx(fp_win32_direct, li, nullptr, FILE_BEGIN)) {
+            throw std::runtime_error(format("seek error: %s", GetErrorMessageWin32(GetLastError()).c_str()));
+        }
+        size_t done = 0;
+        const size_t max_read = (size_t) MAXDWORD & ~(size_t) (A - 1);
+        while (done < a_len) {
+            const DWORD n = (DWORD) std::min(max_read, a_len - done);
+            DWORD nb = 0;
+            if (!ReadFile(fp_win32_direct, buf + done, n, &nb, nullptr) || nb != n) {
+                throw std::runtime_error(format("unbuffered read error: %s", GetErrorMessageWin32(GetLastError()).c_str()));
+            }
+            done += n;
+        }
+    }
+
     bool init_raw_write(DWORD & error) {
         error = ERROR_SUCCESS;
         alignment = 1;
@@ -682,6 +731,56 @@ struct llama_file::impl {
     void seek_raw(size_t) const {}
     void write_raw_unbuffered(const void *, size_t) const {}
 
+    bool open_direct_read() {
+        if (fd != -1) {
+            return true;
+        }
+#ifdef __linux__
+        if (!init_fd()) {
+            LLAMA_LOG_WARN("%s: file '%s' cannot open the direct I/O fd, staying buffered\n",
+                           __func__, fname.c_str());
+            return false;
+        }
+        LLAMA_LOG_INFO("%s: file '%s' opened with direct I/O (alignment: %zu bytes)\n",
+                       __func__, fname.c_str(), alignment);
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    void close_direct_read() {
+        if (fd != -1) {
+            close(fd);
+            fd = -1;
+            alignment = 1;
+        }
+    }
+
+    void read_unbuffered_range(uint64_t pos, size_t len, uint8_t * buf) const {
+        if (fd == -1 || alignment <= 1) {
+            throw std::runtime_error("direct read range requested without the direct I/O fd");
+        }
+        const uint64_t A = (uint64_t) alignment;
+        const uint64_t a_off = pos & ~(A - 1);
+        const uint64_t a_end = (pos + len + (A - 1)) & ~(A - 1);
+        const size_t a_len = (size_t) (a_end - a_off);
+        if (((uintptr_t) buf & (uintptr_t) (A - 1)) != 0) {
+            throw std::runtime_error("direct read range into an unaligned buffer");
+        }
+        if (lseek(fd, (off_t) a_off, SEEK_SET) == (off_t) -1) {
+            throw std::runtime_error(format("seek error: %s", strerror(errno)));
+        }
+        size_t done = 0;
+        while (done < a_len) {
+            const ssize_t n = read(fd, buf + done, a_len - done);
+            if (n <= 0) {
+                throw std::runtime_error(format("direct read error: %s", strerror(errno)));
+            }
+            done += (size_t) n;
+        }
+    }
+
     ~impl() {
         if (fd != -1) {
             close(fd);
@@ -813,6 +912,10 @@ bool llama_file::has_raw_write() const { return pimpl->has_raw_write(); }
 size_t llama_file::raw_alignment() const { return pimpl->raw_alignment(); }
 void llama_file::seek_raw(size_t offset) const { pimpl->seek_raw(offset); }
 void llama_file::write_raw_unbuffered(const void * ptr, size_t len) const { pimpl->write_raw_unbuffered(ptr, len); }
+
+bool llama_file::open_direct_read() { return pimpl->open_direct_read(); }
+void llama_file::close_direct_read() { pimpl->close_direct_read(); }
+void llama_file::read_unbuffered_range(uint64_t pos, size_t len, uint8_t * buf) const { pimpl->read_unbuffered_range(pos, len, buf); }
 
 // llama_mmap
 
