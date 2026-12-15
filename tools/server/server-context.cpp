@@ -3893,10 +3893,16 @@ private:
             return 0;
         }
         if (!data_dft.empty()) {
-            if (ctx_dft == nullptr ||
-                llama_state_seq_set_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) != data_dft.size()) {
+            const size_t n_set = ctx_dft == nullptr ? 0 :
+                llama_state_seq_set_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+            if (n_set != data_dft.size()) {
                 if (ctx_dft != nullptr) {
-                    llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+                    llama_memory_t mem_dft = llama_get_memory(ctx_dft);
+                    SLT_WRN(slot, "draft state debug: set %zu of %zu bytes | ctx_other=%p pos0=%ld..%ld\n",
+                            n_set, data_dft.size(), (void *) llama_get_ctx_other(ctx_dft),
+                            mem_dft != nullptr ? (long) llama_memory_seq_pos_min(mem_dft, slot.id) : -1,
+                            mem_dft != nullptr ? (long) llama_memory_seq_pos_max(mem_dft, slot.id) : -1);
+                    llama_memory_seq_rm(mem_dft, slot.id, -1, -1);
                 }
                 SLT_WRN(slot, "draft state in '%s' does not match the draft context - dropped\n", filepath.c_str());
                 return n_read;
