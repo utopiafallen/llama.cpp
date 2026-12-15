@@ -1,5 +1,6 @@
 #include "llama-io.h"
 
+#include "llama-impl.h"
 #include "llama-mmap.h"
 
 #include "ggml.h"
@@ -190,6 +191,8 @@ void llama_io_read_prefetch::worker_loop() {
 llama_io_write_prefetch::llama_io_write_prefetch(struct llama_file & file, const char * env) : f(file) {
     const char * e = getenv(env);
     on = !(e && atoi(e) == 0);
+    const char * e2 = getenv("LLAMA_SLOT_SAVE_ITEM_TIMING");
+    item_timing_on = e2 != nullptr && atoi(e2) != 0;
     if (on) {
         worker = std::thread([this] { worker_loop(); });
     }
@@ -256,11 +259,14 @@ double llama_io_write_prefetch::t_write_ms() const {
 }
 
 void llama_io_write_prefetch::finish_impl(bool propagate) {
-    if (!on || done) {
+    if (done) {
         return;
     }
     done = true;
-    worker.join();
+    if (on) {
+        worker.join();
+    }
+    log_item_timing();
     if (propagate && failed) {
         std::rethrow_exception(eptr);
     }
@@ -301,23 +307,64 @@ void llama_io_write_prefetch::write_item(uint64_t pos, size_t size, const uint8_
     // everything else (plain slots, the unaligned tail of the file) is
     // written fully buffered
     const size_t A = f.raw_alignment();
+    const int64_t t_item0 = (int64_t) now_us();
     if (A > 1 && ((uintptr_t) src % A) == (pos % A)) {
         const uint64_t h = (A - pos % A) % A; // unaligned head length
         const uint64_t raw_end = (pos + size) - (pos + size) % A;
         if (raw_end > pos + h) {
+            const int64_t t0 = (int64_t) now_us();
             if (h > 0) {
                 f.seek(pos, SEEK_SET);
                 f.write_raw(src, h);
             }
+            const int64_t t1 = (int64_t) now_us();
             f.seek_raw(pos + h);
             f.write_raw_unbuffered(src + h, (size_t) (raw_end - pos - h));
+            const int64_t t2 = (int64_t) now_us();
             if (raw_end < pos + size) {
                 f.seek(raw_end, SEEK_SET);
                 f.write_raw(src + (size_t) (raw_end - pos), (size_t) (pos + size - raw_end));
+            }
+            const int64_t t3 = (int64_t) now_us();
+            t_head_us += (size_t) (t1 - t0);
+            t_mid_us  += (size_t) (t2 - t1);
+            t_tail_us += (size_t) (t3 - t2);
+            n_split++;
+            const double item_ms = (double) (t3 - t_item0) / 1000.0;
+            if (item_ms > max_item_ms) {
+                max_item_ms = item_ms;
+                max_item_pos = pos;
+            }
+            if (item_timing_on) {
+                LLAMA_LOG_INFO("  write_item: pos=%llu size=%zu head=%8.3f mid=%8.3f tail=%8.3f ms\n",
+                               (unsigned long long) pos, size,
+                               (double) (t1 - t0) / 1000.0,
+                               (double) (t2 - t1) / 1000.0,
+                               (double) (t3 - t2) / 1000.0);
             }
             return;
         }
     }
     f.seek(pos, SEEK_SET);
     f.write_raw(src, size);
+    const int64_t t_end = (int64_t) now_us();
+    t_full_us += (size_t) (t_end - t_item0);
+    n_full++;
+    const double item_ms = (double) (t_end - t_item0) / 1000.0;
+    if (item_ms > max_item_ms) {
+        max_item_ms = item_ms;
+        max_item_pos = pos;
+    }
+}
+
+void llama_io_write_prefetch::log_item_timing() {
+    const uint64_t n = n_split + n_full;
+    if (n == 0) {
+        return;
+    }
+    LLAMA_LOG_INFO("%s: n=%llu (split=%llu full=%llu) | head=%8.1f | mid=%8.1f | tail=%8.1f | full=%8.1f ms | max=%8.1f ms @ %llu\n",
+                   __func__,
+                   (unsigned long long) n, (unsigned long long) n_split, (unsigned long long) n_full,
+                   t_head_us / 1000.0, t_mid_us / 1000.0, t_tail_us / 1000.0, t_full_us / 1000.0,
+                   max_item_ms, (unsigned long long) max_item_pos);
 }

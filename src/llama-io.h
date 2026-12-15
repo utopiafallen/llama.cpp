@@ -327,8 +327,22 @@ private:
 
     size_t t_write_us = 0; // worker only
 
+    // per-sub-op write_item timing (worker or sync-path thread), logged once
+    // by finish_impl after the worker has joined; per-item lines are enabled
+    // with LLAMA_SLOT_SAVE_ITEM_TIMING=1
+    size_t   t_head_us = 0;  // seek + buffered head write
+    size_t   t_mid_us  = 0;  // seek + unbuffered middle write
+    size_t   t_tail_us = 0;  // seek + buffered tail write
+    size_t   t_full_us = 0;  // item written fully buffered (unaligned src)
+    uint64_t n_split = 0;
+    uint64_t n_full  = 0;
+    double   max_item_ms = 0.0;
+    uint64_t max_item_pos = 0;
+    bool     item_timing_on = false;
+
     void finish_impl(bool propagate);
     void worker_loop();
+    void log_item_timing();
 
     // write one item to the file, splitting off the sector-aligned middle
     // for the unbuffered handle when the source buffer is position-aligned
