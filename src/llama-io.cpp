@@ -54,7 +54,7 @@ bool llama_io_read_prefetch::enabled() const {
     return on;
 }
 
-uint64_t llama_io_read_prefetch::push(uint64_t pos, size_t size, void * dst) {
+uint64_t llama_io_read_prefetch::push(uint64_t pos, size_t size, void * dst, bool raw) {
     GGML_ASSERT(size > 0);
     GGML_ASSERT(dst != nullptr);
     GGML_ASSERT(pos <= f.size() && size <= f.size() - pos);
@@ -72,6 +72,7 @@ uint64_t llama_io_read_prefetch::push(uint64_t pos, size_t size, void * dst) {
     slots[s].pos  = pos;
     slots[s].size = size;
     slots[s].dst  = (uint8_t *) dst;
+    slots[s].raw  = raw;
     tail.store(item + 1, std::memory_order_release); // the worker sees the slot once it sees tail
     return item;
 }
@@ -163,8 +164,15 @@ void llama_io_read_prefetch::worker_loop() {
         const size_t s = (size_t) (head % N_SLOTS);
         const int64_t t0 = (int64_t) now_us();
         try {
-            f.seek((size_t) slots[s].pos, SEEK_SET);
-            f.read_raw(slots[s].dst, slots[s].size);
+            if (slots[s].raw && f.has_direct_io()) {
+                // unbuffered: the dst buffer is aligned with slack for the
+                // edge sectors, the data lands at
+                // dst + (pos - aligned_down(pos, A))
+                f.read_unbuffered_range(slots[s].pos, slots[s].size, slots[s].dst);
+            } else {
+                f.seek((size_t) slots[s].pos, SEEK_SET);
+                f.read_raw(slots[s].dst, slots[s].size);
+            }
             t_read_us += (size_t) ((int64_t) now_us() - t0);
             head++; // the caller sees the buffer once it sees head
         } catch (...) {

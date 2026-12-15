@@ -147,6 +147,13 @@ struct seq_diff_hash_state {
 //
 // LLAMA_SLOT_LOAD_PREFETCH=0 disables the pipeline (synchronous reads);
 // the save-side callers pass their own env name (LLAMA_SLOT_SAVE_PREFETCH)
+//
+// When the caller pushed an item with raw=true (the v5view data chunks,
+// after open_direct_read() on the file), the worker reads the
+// sector-aligned range around the chunk through the unbuffered handle,
+// bypassing the file cache: the item's destination must be an aligned
+// buffer with slack for the edge sectors, and the data lands at
+// dst + (pos - aligned_down(pos, A)); the consumer applies the skip
 class llama_io_read_prefetch {
 public:
     static constexpr size_t N_SLOTS = 4;
@@ -161,8 +168,9 @@ public:
 
     // claim a ring slot and queue a read of `size` bytes at `pos` into a
     // caller-owned buffer that must stay alive until the read is consumed;
-    // returns the work handle
-    uint64_t push(uint64_t pos, size_t size, void * dst);
+    // raw=true marks the item for the unbuffered aligned-range read (see
+    // the class comment); returns the work handle
+    uint64_t push(uint64_t pos, size_t size, void * dst, bool raw = false);
 
     uint64_t next_handle() const { return tail; }
 
@@ -194,6 +202,7 @@ private:
         uint64_t pos  = 0;
         size_t   size = 0;
         uint8_t * dst = nullptr;
+        bool     raw  = false;
     };
 
     struct llama_file & f;

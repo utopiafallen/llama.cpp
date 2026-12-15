@@ -2546,6 +2546,21 @@ struct llama_io_read_v5view : public llama_io_read_i {
 
     static constexpr size_t CHUNK = 16 * 1024 * 1024; // 16MB
 
+    // aligned staging for the unbuffered read path: 4096-aligned with
+    // slack for the edge sectors the aligned-range read pulls in
+    struct aligned_buf {
+        uint8_t * base = nullptr; // for delete[]
+        uint8_t * ptr  = nullptr; // the aligned start
+        void init(size_t n) {
+            base = new uint8_t[n + 4096];
+            ptr  = (uint8_t *) (((uintptr_t) base + 4095) & ~(uintptr_t) 4095);
+        }
+        ~aligned_buf() {
+            delete[] base;
+        }
+        uint8_t * data() { return ptr; }
+    };
+
     // prefetch pipeline: the worker reads file chunks into caller buffers
     // up to N_SLOTS-1 chunks ahead; before claiming a new chunk the oldest
     // pending one is applied (hash + tensor_set), so the worker's read of
@@ -2553,12 +2568,31 @@ struct llama_io_read_v5view : public llama_io_read_i {
     // The only field read is the section descriptor, which precedes every
     // data read (v8 hoisted the per-layer headers into it), so the hash
     // stays in stream order without deferral and the data phase is a pure
-    // chunk stream with no mid-stream reads
+    // chunk stream with no mid-stream reads.
+    // When the file supports it the data chunks are read through the
+    // unbuffered handle (owned by this view) into the aligned staging:
+    // the worker reads the sector-aligned range around the chunk and the
+    // consumer skips the front bytes pending_skips[] (0 for the buffered
+    // fallback)
     llama_io_read_prefetch                                            pipe;
     uint64_t                                                          pending_read_hnd = 0;
-    std::array<std::vector<uint8_t>, llama_io_read_prefetch::N_SLOTS> pending_bufs;
+    std::array<aligned_buf, llama_io_read_prefetch::N_SLOTS>          pending_bufs;
     std::array<uint64_t, llama_io_read_prefetch::N_SLOTS>             pending_takes;
     std::array<uint64_t, llama_io_read_prefetch::N_SLOTS>             pending_offsets;
+    std::array<uint64_t, llama_io_read_prefetch::N_SLOTS>             pending_skips = {};
+    std::array<uint64_t, llama_io_read_prefetch::N_SLOTS>             pending_pos = {};
+    bool                                                              already_direct = false;
+    bool                                                              raw_ok = false;
+    size_t                                                            raw_align = 1;
+
+    // diagnostic (LLAMA_SLOT_LOAD_VERIFY=1): per-chunk XXH3 of the consumed
+    // buffer; at the end of the data phase the same file ranges are re-read
+    // and compared, so a mismatch is attributed to the read path (worker,
+    // ring, skip) rather than the host->device transfer
+    bool verify_on = false;
+    struct verify_rec { uint64_t pos = 0; uint64_t take = 0; uint64_t h = 0; };
+    std::vector<verify_rec> verify_recs;
+    size_t verify_bad = 0;
 
     llama_io_read_v5view(
             struct llama_file & f_,
@@ -2572,8 +2606,17 @@ struct llama_io_read_v5view : public llama_io_read_i {
         : f(f_), C(C_), meta_size(meta_size_), data_base(data_base_), v_trans(v_trans_),
           layers(layers_), ranges(ranges_), hash(hash_), pipe(f_) {
         field_rem = desc_size();
+        // the data phase reads through the unbuffered handle when the file
+        // supports it; the handle is owned by this view, the other readers
+        // of the file (headers, checkpoints) keep the buffered handle
+        already_direct = f.has_direct_io();
+        raw_ok = (already_direct || f.open_direct_read()) && f.read_alignment() > 1;
+        raw_align = raw_ok ? f.read_alignment() : 1;
+        const char * ve = getenv("LLAMA_SLOT_LOAD_VERIFY");
+        verify_on = ve != nullptr && atoi(ve) != 0;
+        const size_t slack = raw_ok ? 2 * raw_align : 2 * 4096;
         for (auto & buf : pending_bufs) {
-            buf.resize(CHUNK);
+            buf.init(CHUNK + slack);
         }
     }
 
@@ -2581,6 +2624,35 @@ struct llama_io_read_v5view : public llama_io_read_i {
         // wait for the worker before the pending item buffers are destroyed
         // below: a failure mid-flush can leave the worker reading into them
         pipe.join();
+        if (verify_on && pending_read_hnd == pipe.next_handle() && !verify_recs.empty()) {
+            // re-read the consumed ranges through the buffered path and
+            // compare: the worker is joined, so the file is idle
+            std::vector<uint8_t> tmp;
+            for (const auto & vr : verify_recs) {
+                tmp.resize(vr.take);
+                f.seek(vr.pos, SEEK_SET);
+                f.read_raw(tmp.data(), vr.take);
+                const uint64_t h = XXH3_64bits(tmp.data(), vr.take);
+                if (h != vr.h) {
+                    verify_bad++;
+                    if (verify_bad <= 8) {
+                        LLAMA_LOG_ERROR("load verify: file pos %llu take %llu: consumed 0x%016llx != file 0x%016llx\n",
+                                (unsigned long long) vr.pos, (unsigned long long) vr.take,
+                                (unsigned long long) vr.h, (unsigned long long) h);
+                    }
+                }
+            }
+            if (verify_bad) {
+                LLAMA_LOG_ERROR("load verify: %zu of %zu consumed chunks differ from the file - the read path is at fault\n",
+                        verify_bad, verify_recs.size());
+            } else {
+                LLAMA_LOG_INFO("load verify: all %zu consumed chunks match the file - the read path is clean\n",
+                        verify_recs.size());
+            }
+        }
+        if (!already_direct) {
+            f.close_direct_read();
+        }
     }
 
     uint64_t desc_base() const { return data_base + 4*C + (uint64_t) C * meta_size; }
@@ -2771,22 +2843,30 @@ struct llama_io_read_v5view : public llama_io_read_i {
                 // N_SLOTS-1 claims of a load go out back to back, giving
                 // the worker a full runway before the main thread applies)
                 if (pipe.next_handle() - pending_read_hnd == pipe.N_SLOTS - 1) {
-                    const uint64_t pending_take = pending_takes[pending_read_hnd % pending_takes.size()];
-                    const uint64_t  pending_offset = pending_offsets[pending_read_hnd % pending_offsets.size()];
-                    const uint8_t * pending_buf  = pending_bufs[pending_read_hnd % pending_bufs.size()].data();
+                    const size_t idx = pending_read_hnd % pending_takes.size();
+                    const uint64_t pending_take   = pending_takes[idx];
+                    const uint64_t  pending_offset = pending_offsets[idx];
+                    const uint8_t * pending_buf    = pending_bufs[idx].data() + pending_skips[idx];
 
                     pipe.consume(pending_read_hnd, [&]() {
                         if (hash) {
                             hash->update(pending_buf, pending_take);
+                        }
+                        if (verify_on) {
+                            verify_recs.push_back({ pending_pos[idx], pending_take,
+                                XXH3_64bits(pending_buf, pending_take) });
                         }
                         ggml_backend_tensor_set(tensor, pending_buf, pending_offset, pending_take);
                     });
                     ++pending_read_hnd;
                 }
                 const uint64_t new_pending_read = pipe.next_handle();
-                pipe.push(pos, take, pending_bufs[new_pending_read % pending_bufs.size()].data());
-                pending_offsets[new_pending_read % pending_offsets.size()] = offset + done;
-                pending_takes[new_pending_read % pending_takes.size()] = take;
+                const size_t idx = new_pending_read % pending_bufs.size();
+                pending_skips[idx] = raw_ok ? (pos - (pos & ~(uint64_t) (raw_align - 1))) : 0;
+                pending_pos[idx]   = pos;
+                pipe.push(pos, take, pending_bufs[idx].data(), raw_ok);
+                pending_offsets[idx] = offset + done;
+                pending_takes[idx] = take;
             } else {
                 // the pipeline is disabled: the read is synchronous and there
                 // is no worker to overlap, so apply the set right away
@@ -2810,13 +2890,18 @@ struct llama_io_read_v5view : public llama_io_read_i {
             }
         }
         while (pending_read_hnd < pipe.next_handle()) {
-            const uint64_t  pending_take   = pending_takes[pending_read_hnd % pending_takes.size()];
-            const uint64_t  pending_offset = pending_offsets[pending_read_hnd % pending_offsets.size()];
-            const uint8_t * pending_buf    = pending_bufs[pending_read_hnd % pending_bufs.size()].data();
+            const size_t idx = pending_read_hnd % pending_takes.size();
+            const uint64_t  pending_take   = pending_takes[idx];
+            const uint64_t  pending_offset = pending_offsets[idx];
+            const uint8_t * pending_buf    = pending_bufs[idx].data() + pending_skips[idx];
 
             pipe.consume(pending_read_hnd, [&]() {
                 if (hash) {
                     hash->update(pending_buf, pending_take);
+                }
+                if (verify_on) {
+                    verify_recs.push_back({ pending_pos[idx], pending_take,
+                        XXH3_64bits(pending_buf, pending_take) });
                 }
                 ggml_backend_tensor_set(tensor, pending_buf, pending_offset, pending_take);
             });
