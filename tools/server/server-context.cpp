@@ -4087,7 +4087,18 @@ private:
         if (!data_dft.empty()) {
             const size_t n_set = ctx_dft == nullptr ? 0 :
                 llama_state_seq_set_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
-            if (n_set != data_dft.size()) {
+            if (n_set == data_dft.size()) {
+                // exact match - the full draft state was restored
+            } else if (n_set > 8 && n_set < data_dft.size()) {
+                // the reader consumed the draft cache state cleanly and stopped before a trailing
+                // section: the payload was written by a build whose draft context carried extra state
+                // after the kv (e.g. the hybrid MTP draft context, which wrote a recurrent state
+                // section). the kv part is fully restored and consistent - keep it, drop only the
+                // trailing section that this build has no component for
+                SLT_INF(slot, "draft state in '%s' carries %zu trailing bytes from a different build - kept the kv state, dropped the tail\n",
+                        filepath.c_str(), data_dft.size() - n_set);
+            } else {
+                // n_set == 0 (load error, logged by llama) or no state bytes consumed - unusable
                 if (ctx_dft != nullptr) {
                     llama_memory_t mem_dft = llama_get_memory(ctx_dft);
                     SLT_WRN(slot, "draft state debug: set %zu of %zu bytes | ctx_other=%p pos0=%ld..%ld\n",
