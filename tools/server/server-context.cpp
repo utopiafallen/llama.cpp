@@ -4020,8 +4020,14 @@ private:
                 auto * mem_tgt = llama_get_memory(ctx_tgt);
                 const llama_pos dft_min = llama_memory_seq_pos_min(mem_dft, slot.id);
                 const llama_pos dft_max = llama_memory_seq_pos_max(mem_dft, slot.id);
-                const llama_pos tgt_min = llama_memory_seq_pos_min(mem_tgt, slot.id);
+                llama_pos tgt_min = llama_memory_seq_pos_min(mem_tgt, slot.id);
                 const llama_pos tgt_max = llama_memory_seq_pos_max(mem_tgt, slot.id);
+                // for a hybrid target the aggregate pos_min is the position of
+                // the recurrent cell, not of the attention KV - use the
+                // attention cache directly
+                if (const auto * mem_tgt_attn = mem_tgt->diff_kv_cache(); mem_tgt_attn != nullptr) {
+                    tgt_min = mem_tgt_attn->seq_pos_min(slot.id);
+                }
                 SLT_INF(slot, "draft state: pos %d..%d (%u cells, target pos %d..%d)\n",
                         (int) dft_min, (int) dft_max, n_cells, (int) tgt_min, (int) tgt_max);
                 const int32_t n_holes = (int32_t) (dft_max - dft_min + 1) - (int32_t) n_cells;
