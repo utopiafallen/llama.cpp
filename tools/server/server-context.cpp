@@ -1168,7 +1168,7 @@ static bool merge_draft_state_blobs(
     // whose per-entry size carries the 12-byte cell ext only for M-RoPE / PLE
     // models (n_seq_id is 1 here), so try both and take the one that makes the
     // total add up: 16 + meta + 40 + n_layer x count x (k_row + v_row)
-    auto parse = [&rd32, &rd64](const std::vector<uint8_t> & b, uint32_t count,
+    auto parse = [&rd32, &rd64, HDR, DHDR](const std::vector<uint8_t> & b, uint32_t count,
                     uint32_t & meta_per_cell, uint32_t & n_layer,
                     uint64_t & k_row, uint64_t & v_row) {
         for (uint32_t mpc : { 12u, 24u }) {
