@@ -3982,10 +3982,49 @@ private:
         std::vector<uint8_t> data_dft;
         std::vector<uint8_t> data_spec;
         if (ctx_dft != nullptr) {
-            data_dft.resize(llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE));
-            llama_state_seq_get_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+            const size_t n_dft = llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+            data_dft.resize(n_dft);
+            if (n_dft > 0 &&
+                llama_state_seq_get_data_ext(ctx_dft, data_dft.data(), n_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) != n_dft) {
+                SLT_WRN(slot, "failed to read the draft state (%zu bytes expected) - refusing to persist a corrupt blob\n", n_dft);
+                return false;
+            }
         }
         common_speculative_get_state(spec.get(), slot.id, data_spec);
+
+        // completeness check: whatever the draft cache holds is persisted as
+        // is, and an incomplete draft (missing prefix, lagging tail, or an
+        // interior hole left by a failed draft process) keeps the MTP
+        // proposals systematically wrong for the whole conversation
+        if (ctx_dft != nullptr && data_dft.size() >= 16) {
+            uint32_t n_stream = 0;
+            uint32_t n_cells  = 0;
+            std::memcpy(&n_stream, data_dft.data() + 8,  4);
+            std::memcpy(&n_cells,  data_dft.data() + 12, 4);
+            if (n_stream == 1) {
+                auto * mem_dft = llama_get_memory(ctx_dft);
+                auto * mem_tgt = llama_get_memory(ctx_tgt);
+                const llama_pos dft_min = llama_memory_seq_pos_min(mem_dft, slot.id);
+                const llama_pos dft_max = llama_memory_seq_pos_max(mem_dft, slot.id);
+                const llama_pos tgt_min = llama_memory_seq_pos_min(mem_tgt, slot.id);
+                const llama_pos tgt_max = llama_memory_seq_pos_max(mem_tgt, slot.id);
+                SLT_INF(slot, "draft state: pos %d..%d (%u cells, target pos %d..%d)\n",
+                        (int) dft_min, (int) dft_max, n_cells, (int) tgt_min, (int) tgt_max);
+                const int32_t n_holes = (int32_t) (dft_max - dft_min + 1) - (int32_t) n_cells;
+                if (dft_min > tgt_min) {
+                    SLT_WRN(slot, "draft state is incomplete: missing the first %d positions (front gap) - the draft catch-up re-primes it at the next restore\n",
+                            (int) (dft_min - tgt_min));
+                }
+                if (dft_max < tgt_max) {
+                    SLT_WRN(slot, "draft state is incomplete: missing the last %d positions (tail gap) - MTP degrades until the context is re-primed\n",
+                            (int) (tgt_max - dft_max));
+                }
+                if (n_holes > 0) {
+                    SLT_WRN(slot, "draft state is incomplete: %d cells missing inside pos %d..%d - a draft process failure dropped them\n",
+                            n_holes, (int) dft_min, (int) dft_max);
+                }
+            }
+        }
 
         std::unique_ptr<slot_save_file> file;
         try {
