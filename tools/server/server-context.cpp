@@ -4148,13 +4148,35 @@ private:
             if (n_set == data_dft.size()) {
                 // exact match - the full draft state was restored
             } else if (n_set > 8 && n_set < data_dft.size()) {
-                // the reader consumed the draft cache state cleanly and stopped before a trailing
-                // section: the payload was written by a build whose draft context carried extra state
-                // after the kv (e.g. the hybrid MTP draft context, which wrote a recurrent state
-                // section). the kv part is fully restored and consistent - keep it, drop only the
-                // trailing section that this build has no component for
-                SLT_INF(slot, "draft state in '%s' carries %zu trailing bytes from a different build - kept the kv state, dropped the tail\n",
-                        filepath.c_str(), data_dft.size() - n_set);
+                // the reader consumed the draft cache state cleanly and stopped before the end of
+                // the blob. two very different causes share this shape, and they must be told apart:
+                //   (a) benign cross-build: the payload was written by a build whose draft context
+                //       carried extra state after the kv (e.g. the hybrid MTP draft context, which
+                //       wrote a recurrent state section). the kv is fully restored; only the trailing
+                //       section this build has no component for is dropped.
+                //   (b) real tail loss: the kv itself is short - the reader restored fewer cells
+                //       than the blob header claims, so the dropped bytes are the missing kv tail,
+                //       not a foreign section. that silently degrades the MTP for the whole
+                //       conversation, so it must be an error, not an info line.
+                // discriminate by the cell count: if the restored draft holds fewer positions than
+                // the blob header claims, the kv tail was not restored (case b).
+                uint32_t n_stream = 0, n_cells = 0;
+                if (data_dft.size() >= 16) {
+                    std::memcpy(&n_stream, data_dft.data() + 8,  4);
+                    std::memcpy(&n_cells,  data_dft.data() + 12, 4);
+                }
+                auto * mem_dft = llama_get_memory(ctx_dft);
+                const llama_pos d_min = llama_memory_seq_pos_min(mem_dft, slot.id);
+                const llama_pos d_max = llama_memory_seq_pos_max(mem_dft, slot.id);
+                const int32_t n_restored = (d_max >= 0) ? (int32_t) (d_max - d_min + 1) : 0;
+                if (n_stream == 1 && n_restored < (int32_t) n_cells) {
+                    SLT_ERR(slot, "draft state in '%s' is INCOMPLETE: the blob claims %u cells but only %d positions were restored (pos %d..%d) - %d cells of the draft kv tail were dropped (%zu bytes). this is a save/restore data loss, not a benign cross-build tail; the draft is degraded for this conversation\n",
+                            filepath.c_str(), n_cells, n_restored, (int) d_min, (int) d_max,
+                            (int) ((int32_t) n_cells - n_restored), data_dft.size() - n_set);
+                } else {
+                    SLT_INF(slot, "draft state in '%s' carries %zu trailing bytes from a different build - kept the kv state, dropped the tail\n",
+                            filepath.c_str(), data_dft.size() - n_set);
+                }
             } else {
                 // n_set == 0 (load error, logged by llama) or no state bytes consumed - unusable
                 if (ctx_dft != nullptr) {
