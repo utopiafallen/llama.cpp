@@ -4040,7 +4040,7 @@ private:
                             (int) (tgt_max - dft_max));
                 }
                 if (n_holes > 0) {
-                    SLT_WRN(slot, "draft state is incomplete: %d cells missing inside pos %d..%d - a draft process failure dropped them\n",
+                    SLT_WRN(slot, "draft state is incomplete: %d cells missing inside pos %d..%d (interior hole - dropped or never written, e.g. an earlier trailing gap) - MTP degrades until the context is re-primed\n",
                             n_holes, (int) dft_min, (int) dft_max);
                 }
             }
