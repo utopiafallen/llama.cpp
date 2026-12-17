@@ -4043,6 +4043,19 @@ private:
                     SLT_WRN(slot, "draft state is incomplete: %d cells missing inside pos %d..%d (interior hole - dropped or never written, e.g. an earlier trailing gap) - MTP degrades until the context is re-primed\n",
                             n_holes, (int) dft_min, (int) dft_max);
                 }
+                if (dft_max > tgt_max) {
+                    SLT_WRN(slot, "draft state extends beyond the target context (draft pos max %d > target %d) - every draft write will fail the position check until the context is re-primed\n",
+                            (int) dft_max, (int) tgt_max);
+                }
+            }
+        }
+
+        if (spec != nullptr) {
+            common_speculative_draft_health dh;
+            common_speculative_get_draft_health(spec.get(), slot.id, dh);
+            if (dh.n_kv_fail > 0 || dh.n_prop_fail > 0) {
+                SLT_WRN(slot, "draft health: %d kv failure(s) at pos %d..%d, %d proposal failure(s) since the last report\n",
+                        dh.n_kv_fail, (int) dh.pos_kv_lo, (int) dh.pos_kv_hi, dh.n_prop_fail);
             }
         }
 
@@ -4154,6 +4167,35 @@ private:
                 }
                 SLT_WRN(slot, "draft state in '%s' does not match the draft context - dropped\n", filepath.c_str());
                 return n_read;
+            }
+        }
+        if (!data_dft.empty() && ctx_dft != nullptr && data_dft.size() >= 16) {
+            // completeness check of the restored draft: the blob's cell count
+            // against the restored position range - interior holes (an earlier
+            // dropped batch, or an earlier tail gap the conversation outgrew)
+            // degrade the MTP for the whole conversation
+            uint32_t n_stream = 0;
+            uint32_t n_cells  = 0;
+            std::memcpy(&n_stream, data_dft.data() + 8,  4);
+            std::memcpy(&n_cells,  data_dft.data() + 12, 4);
+            if (n_stream == 1) {
+                auto * mem_dft = llama_get_memory(ctx_dft);
+                const llama_pos d_min = llama_memory_seq_pos_min(mem_dft, slot.id);
+                const llama_pos d_max = llama_memory_seq_pos_max(mem_dft, slot.id);
+                if (d_max >= 0) {
+                    const int32_t n_holes = (int32_t) (d_max - d_min + 1) - (int32_t) n_cells;
+                    if (n_holes > 0) {
+                        SLT_WRN(slot, "draft state restored with %d interior holes (pos %d..%d, %u cells) - MTP degrades for this conversation\n",
+                                n_holes, (int) d_min, (int) d_max, n_cells);
+                    }
+                    if (ctx_tgt != nullptr) {
+                        const llama_pos t_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+                        if (d_max > t_max) {
+                            SLT_WRN(slot, "draft state extends beyond the target context (draft pos max %d > target %d) - every draft write will fail the position check until the context is re-primed\n",
+                                    (int) d_max, (int) t_max);
+                        }
+                    }
+                }
             }
         }
         if (!data_spec.empty()) {

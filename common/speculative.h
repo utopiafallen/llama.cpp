@@ -99,6 +99,19 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
 void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
 
+// per-seq draft-state health: a failed llama_process on the draft context
+// drops that batch's draft KV cells (a permanent interior hole that degrades
+// the MTP proposals for the whole conversation) or, on the proposal side,
+// only that step's draft (no state damage). reported and reset on read.
+struct common_speculative_draft_health {
+    int32_t   n_kv_fail   = 0; // process() batches that failed on the draft context
+    int32_t   n_prop_fail = 0; // draft() proposal steps that failed
+    llama_pos pos_kv_lo   = -1; // position range of the kv failures
+    llama_pos pos_kv_hi   = -1;
+};
+
+void common_speculative_get_draft_health(common_speculative * spec, llama_seq_id seq_id, common_speculative_draft_health & health);
+
 // print statistics about the speculative decoding
 void common_speculative_print_stats(const common_speculative * spec);
 
