@@ -1164,30 +1164,39 @@ static bool merge_draft_state_blobs(
         return false;
     }
 
-    // parse the geometry of one blob, deriving the meta entry size from the
-    // total (it carries the 12-byte cell ext only for M-RoPE / PLE models)
+    // parse the geometry of one blob. the data header follows the meta section,
+    // whose per-entry size carries the 12-byte cell ext only for M-RoPE / PLE
+    // models (n_seq_id is 1 here), so try both and take the one that makes the
+    // total add up: 16 + meta + 40 + n_layer x count x (k_row + v_row)
     auto parse = [&rd32, &rd64](const std::vector<uint8_t> & b, uint32_t count,
                     uint32_t & meta_per_cell, uint32_t & n_layer,
                     uint64_t & k_row, uint64_t & v_row) {
-        if (rd32(b.data() + HDR) != 0) { // v_trans
-            return false;
+        for (uint32_t mpc : { 12u, 24u }) {
+            const size_t meta_bytes = (size_t) count * mpc;
+            const size_t meta_end   = HDR + meta_bytes;
+            if (b.size() < meta_end + DHDR) {
+                continue;
+            }
+            if (rd32(b.data() + meta_end) != 0) { // v_trans
+                continue;
+            }
+            const uint32_t nl = rd32(b.data() + meta_end + 4);
+            const uint64_t kr = rd64(b.data() + meta_end + 20);
+            const uint64_t vr = rd64(b.data() + meta_end + 32);
+            if (nl == 0 || kr == 0 || vr == 0) {
+                continue;
+            }
+            const size_t expected = meta_end + DHDR + (size_t) nl * count * (kr + vr);
+            if (expected != b.size()) {
+                continue;
+            }
+            meta_per_cell = mpc;
+            n_layer       = nl;
+            k_row         = kr;
+            v_row         = vr;
+            return true;
         }
-        n_layer = rd32(b.data() + HDR + 4);
-        k_row   = rd64(b.data() + HDR + 20);
-        v_row   = rd64(b.data() + HDR + 32);
-        if (n_layer == 0 || k_row == 0 || v_row == 0) {
-            return false;
-        }
-        const size_t data_bytes = (size_t) n_layer * count * (k_row + v_row);
-        if (b.size() < HDR + DHDR + data_bytes) {
-            return false;
-        }
-        const size_t meta_bytes = b.size() - HDR - DHDR - data_bytes;
-        if (meta_bytes == 0 || meta_bytes % count != 0) {
-            return false;
-        }
-        meta_per_cell = (uint32_t) (meta_bytes / count);
-        return true;
+        return false;
     };
 
     uint32_t mpc_f, mpc_t, n_layer_f, n_layer_t;
