@@ -20,6 +20,8 @@
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "../../src/llama-io.h"  // seq_diff_hash_state + llama_io_read_prefetch
 #include "../../src/llama-mmap.h" // llama_file: second read-only handle for the prefetch worker
+#include "../../src/llama-memory.h"  // llama_memory_i::diff_kv_cache
+#include "../../src/llama-kv-cache.h" // llama_kv_cache::seq_pos_min
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -1213,6 +1215,13 @@ private:
 
     common_speculative_ptr spec;
 
+    // the empty (zero-cell) PARTIAL_ONLY state payload of ctx_tgt, captured at
+    // startup for the draft catch-up: setting the PARTIAL_ONLY state to this
+    // payload clears the recurrent state (the attention KV is untouched), so a
+    // re-prime forward can start from the initial state; empty when the target
+    // memory has no recurrent (partial) state
+    std::vector<uint8_t> dft_catchup_clear_state;
+
     bool add_bos_token = true;
 
     int32_t n_ctx; // total context for all clients / slots
@@ -1439,6 +1448,37 @@ private:
         if (ctx_tgt == nullptr) {
             SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
             return false;
+        }
+
+        // capture the empty (zero-cell) recurrent state payload of the target
+        // context, for the draft catch-up at slot restore: setting the
+        // PARTIAL_ONLY state to this payload clears the recurrent state while
+        // leaving the attention KV untouched, so a re-prime forward can start
+        // from the initial state. nothing has decoded on this context yet, so
+        // the state is empty; if a warmup advanced it anyway, clear the (fresh)
+        // cache and re-capture
+        {
+            const size_t n = llama_state_seq_get_size_ext(ctx_tgt, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            if (n >= 4) {
+                std::vector<uint8_t> buf;
+                buf.resize(n);
+                if (llama_state_seq_get_data_ext(ctx_tgt, buf.data(), n, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == n) {
+                    uint32_t cell_count = 0;
+                    std::memcpy(&cell_count, buf.data(), 4);
+                    if (cell_count != 0) {
+                        llama_memory_seq_rm(llama_get_memory(ctx_tgt), 0, -1, -1);
+                        const size_t n2 = llama_state_seq_get_size_ext(ctx_tgt, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                        if (n2 == n &&
+                            llama_state_seq_get_data_ext(ctx_tgt, buf.data(), n2, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == n2) {
+                            std::memcpy(&cell_count, buf.data(), 4);
+                        }
+                    }
+                    if (cell_count == 0) {
+                        dft_catchup_clear_state = std::move(buf);
+                        SRV_DBG("%s", "draft catch-up: captured the empty recurrent state payload\n");
+                    }
+                }
+            }
         }
 
         vocab = llama_model_get_vocab(model_tgt);
@@ -4301,6 +4341,152 @@ private:
                     const int64_t t_ckpt = ggml_time_us();
                     const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
                     const int64_t t_dft = ggml_time_us();
+
+                    // draft catch-up: the restored draft state can be missing its prefix
+                    // (a front gap left when the draft was cleared partway through the
+                    // conversation, or an empty draft) - the draft can never
+                    // re-accumulate those positions during decoding, so the MTP
+                    // acceptance would stay at 0 forever. Re-run the target over the
+                    // missing positions here, delaying the restore, so the draft
+                    // re-captures the hidden rows. The target state is preserved:
+                    // the recurrent state is captured and restored around the
+                    // recompute (the context-checkpoint path), the attention KV
+                    // cells are rewritten with identical values, and the spec stash
+                    // (the pending hidden row) is re-applied. The completed draft is
+                    // persisted by the next release-time save.
+                    {
+                        const int32_t n_catchup_max = params_base.n_draft_catchup_max;
+                        if (ctx_dft != nullptr && slot->spec != nullptr && n_catchup_max > 0) {
+                            auto * mem_dft = llama_get_memory(ctx_dft);
+                            const llama_pos dft_pos_min = llama_memory_seq_pos_min(mem_dft, slot->id);
+                            const llama_pos dft_pos_max = llama_memory_seq_pos_max(mem_dft, slot->id);
+                            const int32_t n_slot_tokens = (int32_t) slot->prompt.tokens.size();
+                            // a front gap: the draft is missing [0, dft_pos_min); an empty
+                            // draft is a gap of the whole context. the hook runs on every
+                            // target batch, so a complete draft always tracks to the end -
+                            // a tail gap is not expected
+                            // the target attention KV front, from the attention cache
+                            // directly: the hybrid aggregate pos_min is the position of
+                            // the recurrent cell, not of the attention KV. nullptr when
+                            // the target has no attention KV (pure recurrent) - a draft
+                            // front gap can never be re-primed then
+                            const auto * mem_tgt_attn = llama_get_memory(ctx_tgt)->diff_kv_cache();
+                            const bool target_holds_front =
+                                (mem_tgt_attn != nullptr) && (mem_tgt_attn->seq_pos_min(slot->id) <= 0);
+                            int32_t n_gap = 0;
+                            if (dft_pos_max < 0) {
+                                // an empty draft: a gap of the whole context - but only a
+                                // bug when the target still holds position 0: when the
+                                // target KV is itself windowed or shifted (SWA,
+                                // ctx_shift) it starts at a later position and the absent
+                                // draft cells were legitimately evicted
+                                n_gap = target_holds_front ? n_slot_tokens : 0;
+                            } else if (dft_pos_min > 0) {
+                                // a front gap: the draft is missing [0, dft_pos_min) - same
+                                // guard as above: only re-prime positions the target holds
+                                n_gap = target_holds_front ? (int32_t) dft_pos_min : 0;
+                            }
+                            SLT_INF(*slot, "draft state: pos %d..%d (slot %d tokens)%s\n",
+                                    dft_pos_min, dft_pos_max, n_slot_tokens,
+                                    n_gap > 0 ? ", front gap" : "");
+                            if (n_gap > 0) {
+                                if (n_gap > n_catchup_max || slot->prompt.tokens.size() < (size_t) n_gap) {
+                                    SLT_WRN(*slot, "draft catch-up skipped: gap %d exceeds --draft-catchup-max %d - MTP stays degraded for this conversation\n",
+                                            n_gap, n_catchup_max);
+                                } else if (slot->prompt.tokens.has_mtmd) {
+                                    SLT_WRN(*slot, "%s", "draft catch-up skipped: the restored prompt contains media - MTP stays degraded for this conversation\n");
+                                } else {
+                                    const int64_t t_cu = ggml_time_us();
+                                    bool cu_ok = true;
+
+                                    // 1) capture the recurrent (PARTIAL_ONLY) state - the same
+                                    //    payload a context checkpoint stores
+                                    const size_t st_size = llama_state_seq_get_size_ext(ctx_tgt, slot->id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                                    std::vector<uint8_t> st_saved;
+                                    bool st_saved_ok = false;
+                                    if (cu_ok && st_size > 0) {
+                                        st_saved.resize(st_size);
+                                        const size_t n = llama_state_seq_get_data_ext(ctx_tgt, st_saved.data(), st_size, slot->id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                                        if (n != st_size) {
+                                            SLT_WRN(*slot, "draft catch-up aborted: failed to capture the recurrent state (%zu of %zu bytes)\n", n, st_size);
+                                            cu_ok = false;
+                                        } else {
+                                            st_saved_ok = true;
+                                        }
+                                    }
+                                    // 2) the spec stash (the pending hidden row) is clobbered by
+                                    //    the recompute - capture it for the re-apply below
+                                    std::vector<uint8_t> st_spec;
+                                    if (cu_ok) {
+                                        common_speculative_get_state(slot->spec, slot->id, st_spec);
+                                    }
+                                    // 3) zero the spec stash (the pending hidden row): the
+                                    //    re-prime must pair position 0 with the initial (zero)
+                                    //    row, as the original prefill did - not with the
+                                    //    restored stash, which is the row at n_tokens-1
+                                    if (cu_ok && !st_spec.empty()) {
+                                        common_speculative_set_state(slot->spec, slot->id, std::vector<uint8_t>(st_spec.size(), 0));
+                                    }
+                                    // 4) clear the recurrent state only (the attention KV is
+                                    //    untouched): set the PARTIAL_ONLY state to the empty
+                                    //    (zero-cell) payload captured at startup, so the
+                                    //    recompute starts from the initial state
+                                    if (cu_ok && st_size > 0) {
+                                        if (dft_catchup_clear_state.empty()) {
+                                            SLT_WRN(*slot, "%s", "draft catch-up aborted: no empty recurrent state payload captured at startup\n");
+                                            cu_ok = false;
+                                        } else if (llama_state_seq_set_data_ext(ctx_tgt, dft_catchup_clear_state.data(), dft_catchup_clear_state.size(), slot->id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != dft_catchup_clear_state.size()) {
+                                            SLT_WRN(*slot, "%s", "draft catch-up aborted: failed to clear the recurrent state\n");
+                                            cu_ok = false;
+                                        }
+                                    }
+                                    // 5) recompute [0, n_gap) in prefill-sized chunks; the MTP
+                                    //    process hook re-primes the draft cells from the target
+                                    //    hidden rows (the same pair the normal decode path runs)
+                                    if (cu_ok) {
+                                        const int32_t n_chunk = std::max(1, std::min(params_base.n_batch, n_gap));
+                                        for (int32_t off = 0; cu_ok && off < n_gap; off += n_chunk) {
+                                            const int32_t n = std::min(n_chunk, n_gap - off);
+                                            common_batch batch(ctx_tgt);
+                                            for (int32_t i = 0; i < n; ++i) {
+                                                batch.add(slot->prompt.tokens[off + i], (llama_pos) (off + i), slot->id, false);
+                                            }
+                                            if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                                                SLT_WRN(*slot, "draft catch-up aborted: target recompute failed at pos %d\n", off);
+                                                cu_ok = false;
+                                                break;
+                                            }
+                                            if (!common_speculative_process(slot->spec, batch)) {
+                                                SLT_WRN(*slot, "draft catch-up aborted: draft re-prime failed at pos %d\n", off);
+                                                cu_ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    // 6) restore the recurrent state and the spec stash - always,
+                                    //    even when the recompute failed, so the target is left
+                                    //    exactly as the restore left it
+                                    if (st_saved_ok &&
+                                        llama_state_seq_set_data_ext(ctx_tgt, st_saved.data(), st_saved.size(), slot->id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != st_saved.size()) {
+                                        SLT_WRN(*slot, "%s", "draft catch-up: failed to restore the recurrent state - the target state may be stale\n");
+                                        cu_ok = false;
+                                    }
+                                    if (cu_ok && !st_spec.empty()) {
+                                        common_speculative_set_state(slot->spec, slot->id, st_spec);
+                                    }
+                                    if (cu_ok) {
+                                        const int64_t t_cu_end = ggml_time_us();
+                                        SLT_INF(*slot, "draft catch-up: re-primed %d missing draft cells (pos 0..%d) in %7.1f ms | %7.1f tokens/s | draft pos %d..%d\n",
+                                                n_gap, n_gap - 1,
+                                                (t_cu_end - t_cu) / 1000.0,
+                                                (double) n_gap / ((t_cu_end - t_cu) / 1e6),
+                                                llama_memory_seq_pos_min(mem_dft, slot->id),
+                                                llama_memory_seq_pos_max(mem_dft, slot->id));
+                                    }
+                                }
+                            }
+                        }
+                    }
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;

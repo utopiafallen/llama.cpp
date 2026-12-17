@@ -1704,6 +1704,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--draft-catchup-max"}, "N",
+        string_format("max draft cells to re-prime at slot restore when the saved draft state is missing its prefix; the target is re-run over the missing positions so the MTP draft can recover (default: %d, 0 = disabled)", params.n_draft_catchup_max),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("draft-catchup-max must be non-negative");
+            }
+            params.n_draft_catchup_max = value;
+        }
+    ).set_env("LLAMA_ARG_DRAFT_CATCHUP_MAX").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),
