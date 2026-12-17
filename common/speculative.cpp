@@ -2233,15 +2233,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
-        if (n_tokens > n_batch_tgt) {
-            // the h_nextn rows are indexed by batch offset - fail the draft
-            // write gracefully and account it instead of aborting the whole
-            // server (the GGML_ASSERT here used to)
-            SPC_ERR("target batch %d exceeds the h_nextn buffer of %d rows - skipping the draft write\n",
-                    n_tokens, n_batch_tgt);
-            return false;
-        }
-
         auto * ctx_tgt = this->params.ctx_tgt;
         auto * ctx_dft = this->params.ctx_dft;
 
@@ -2258,6 +2249,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             //                                                       ^--- this is a problem
             // TODO:this is generally true, but would be nice to assert it
             if (dev_rows) {
+                GGML_ASSERT(n_tokens <= n_batch_tgt && "the target batch exceeds the h_nextn device buffer");
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                     if (i_batch_beg[seq_id] >= 0) {
                         llama_set_embeddings_nextn_rows(ctx_tgt, n_batch_tgt + seq_id, 1, pending_h[seq_id].data());
