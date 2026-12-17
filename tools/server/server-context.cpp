@@ -1128,6 +1128,130 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
     return true;
 }
 
+// merge the two full-state blobs of the same pure-attention draft cache into
+// one: the front cells (f) must end below the tail cells (t) - the cell meta
+// and the per-layer K/V row blocks are concatenated. both blobs have the
+// layout of llama_state_seq_get_data_ext() with LLAMA_STATE_SEQ_FLAGS_NONE:
+//   io_magic u32, seq_id u32, n_stream u32, cell_count u32,
+//   meta: cell_count x (pos i32, n_seq_id u32, [cell ext 12B], n_seq_id x u32),
+//   v_trans u32, n_layer u32, n_rot_k u32, n_rot_v u32, k_type i32,
+//   k_size_row u64, v_type i32, v_size_row u64,
+//   K: n_layer x (cell_count x k_size_row), V: n_layer x (cell_count x v_size_row)
+static bool merge_draft_state_blobs(
+        const std::vector<uint8_t> & f,
+        const std::vector<uint8_t> & t,
+        std::vector<uint8_t> &       out)
+{
+    const size_t HDR  = 16;
+    const size_t DHDR = 40;
+    if (f.size() < HDR + DHDR || t.size() < HDR + DHDR) {
+        return false;
+    }
+
+    auto rd32 = [](const uint8_t * p) { uint32_t v; std::memcpy(&v, p, 4); return v; };
+    auto rd64 = [](const uint8_t * p) { uint64_t v; std::memcpy(&v, p, 8); return v; };
+
+    if (rd32(f.data())     != rd32(t.data())     || // io_magic
+        rd32(f.data() + 4) != rd32(t.data() + 4) || // seq_id
+        rd32(f.data() + 8) != 1       ||           // n_stream
+        rd32(t.data() + 8) != 1) {
+        return false;
+    }
+
+    const uint32_t cf = rd32(f.data() + 12);
+    const uint32_t ct = rd32(t.data() + 12);
+    if (cf == 0 || ct == 0) {
+        return false;
+    }
+
+    // parse the geometry of one blob, deriving the meta entry size from the
+    // total (it carries the 12-byte cell ext only for M-RoPE / PLE models)
+    auto parse = [&rd32, &rd64](const std::vector<uint8_t> & b, uint32_t count,
+                    uint32_t & meta_per_cell, uint32_t & n_layer,
+                    uint64_t & k_row, uint64_t & v_row) {
+        if (rd32(b.data() + HDR) != 0) { // v_trans
+            return false;
+        }
+        n_layer = rd32(b.data() + HDR + 4);
+        k_row   = rd64(b.data() + HDR + 20);
+        v_row   = rd64(b.data() + HDR + 32);
+        if (n_layer == 0 || k_row == 0 || v_row == 0) {
+            return false;
+        }
+        const size_t data_bytes = (size_t) n_layer * count * (k_row + v_row);
+        if (b.size() < HDR + DHDR + data_bytes) {
+            return false;
+        }
+        const size_t meta_bytes = b.size() - HDR - DHDR - data_bytes;
+        if (meta_bytes == 0 || meta_bytes % count != 0) {
+            return false;
+        }
+        meta_per_cell = (uint32_t) (meta_bytes / count);
+        return true;
+    };
+
+    uint32_t mpc_f, mpc_t, n_layer_f, n_layer_t;
+    uint64_t k_row_f, v_row_f, k_row_t, v_row_t;
+    if (!parse(f, cf, mpc_f, n_layer_f, k_row_f, v_row_f) ||
+        !parse(t, ct, mpc_t, n_layer_t, k_row_t, v_row_t) ||
+        mpc_f != mpc_t || n_layer_f != n_layer_t ||
+        k_row_f != k_row_t || v_row_f != v_row_t) {
+        return false;
+    }
+
+    // the front must end below the tail (the pos field is the first of each meta entry)
+    const int32_t pos_f_end = (int32_t) rd32(f.data() + HDR + (size_t) (cf - 1) * mpc_f);
+    const int32_t pos_t_beg = (int32_t) rd32(t.data() + HDR);
+    if (pos_f_end >= pos_t_beg) {
+        return false;
+    }
+
+    const uint32_t n_layer = n_layer_f;
+    const uint64_t k_row   = k_row_f;
+    const uint64_t v_row   = v_row_f;
+    const size_t   meta_f  = (size_t) cf * mpc_f;
+    const size_t   meta_t  = (size_t) ct * mpc_f;
+
+    out.resize(HDR + meta_f + meta_t + DHDR + (size_t) n_layer * (cf + ct) * (k_row + v_row));
+
+    // header with the summed cell count
+    std::memcpy(out.data(), f.data(), HDR);
+    const uint32_t cnt = cf + ct;
+    std::memcpy(out.data() + 12, &cnt, 4);
+
+    // meta: front then tail (already in ascending position order)
+    std::memcpy(out.data() + HDR,          f.data() + HDR, meta_f);
+    std::memcpy(out.data() + HDR + meta_f, t.data() + HDR, meta_t);
+
+    const size_t d0 = HDR + meta_f + meta_t;
+
+    // data header (identical in both)
+    std::memcpy(out.data() + d0, f.data() + HDR + meta_f, DHDR);
+
+    // K row blocks, per layer: front then tail
+    const size_t f_k0 = HDR + meta_f + DHDR;
+    const size_t t_k0 = HDR + meta_t + DHDR;
+    size_t od = d0 + DHDR;
+    for (uint32_t l = 0; l < n_layer; ++l) {
+        std::memcpy(out.data() + od, f.data() + f_k0 + (size_t) l * cf * k_row, (size_t) cf * k_row);
+        od += (size_t) cf * k_row;
+        std::memcpy(out.data() + od, t.data() + t_k0 + (size_t) l * ct * k_row, (size_t) ct * k_row);
+        od += (size_t) ct * k_row;
+    }
+
+    // V row blocks, per layer: front then tail
+    const size_t f_v0 = f_k0 + (size_t) n_layer * cf * k_row;
+    const size_t t_v0 = t_k0 + (size_t) n_layer * ct * k_row;
+    for (uint32_t l = 0; l < n_layer; ++l) {
+        std::memcpy(out.data() + od, f.data() + f_v0 + (size_t) l * cf * v_row, (size_t) cf * v_row);
+        od += (size_t) cf * v_row;
+        std::memcpy(out.data() + od, t.data() + t_v0 + (size_t) l * ct * v_row, (size_t) ct * v_row);
+        od += (size_t) ct * v_row;
+    }
+
+    return od == out.size();
+}
+
 //
 // server_context_impl (private implementation)
 //
@@ -4408,6 +4532,33 @@ private:
                                     const int64_t t_cu = ggml_time_us();
                                     bool cu_ok = true;
 
+                                    // the draft KV cannot receive batch writes below its own
+                                    // seq_pos_max (the M-RoPE position check), and a
+                                    // per-sequence state restore clears that sequence's cells
+                                    // first - so the front cannot be re-primed while the
+                                    // restored tail is still in the draft cache. Save the
+                                    // draft's current state (the tail) aside, clear the
+                                    // draft cache, re-prime the front, then merge the two
+                                    // halves back with a single state restore. this requires
+                                    // a pure-attention draft (no recurrent cells to splice)
+                                    std::vector<uint8_t> dft_tail;
+                                    bool dft_tail_ok = false;
+                                    if (cu_ok && dft_pos_max >= 0) {
+                                        if (llama_state_seq_get_size_ext(ctx_dft, slot->id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) > 0) {
+                                            SLT_WRN(*slot, "%s", "draft catch-up aborted: the draft cache has recurrent cells - the front re-prime is not supported for this model\n");
+                                            cu_ok = false;
+                                        } else {
+                                            const size_t n = llama_state_seq_get_size_ext(ctx_dft, slot->id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                                            dft_tail.resize(n);
+                                            if (llama_state_seq_get_data_ext(ctx_dft, dft_tail.data(), n, slot->id, LLAMA_STATE_SEQ_FLAGS_NONE) != n) {
+                                                SLT_WRN(*slot, "%s", "draft catch-up aborted: failed to read the draft state\n");
+                                                cu_ok = false;
+                                            } else {
+                                                dft_tail_ok = true;
+                                            }
+                                        }
+                                    }
+
                                     // 1) capture the recurrent (PARTIAL_ONLY) state - the same
                                     //    payload a context checkpoint stores
                                     const size_t st_size = llama_state_seq_get_size_ext(ctx_tgt, slot->id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
@@ -4449,6 +4600,12 @@ private:
                                             cu_ok = false;
                                         }
                                     }
+                                    // 4b) clear the draft cache: with the tail in place the
+                                    //     re-prime positions would violate the M-RoPE
+                                    //     position check (they are below the tail's seq_pos_max)
+                                    if (cu_ok && dft_tail_ok) {
+                                        llama_memory_seq_rm(mem_dft, slot->id, -1, -1);
+                                    }
                                     // 5) recompute [0, n_gap) in prefill-sized chunks; the MTP
                                     //    process hook re-primes the draft cells from the target
                                     //    hidden rows (the same pair the normal decode path runs)
@@ -4472,7 +4629,41 @@ private:
                                             }
                                         }
                                     }
-                                    // 6) restore the recurrent state and the spec stash - always,
+                                    // 6) put the draft back together: read the re-primed front,
+                                    //    splice it with the saved tail, and restore both halves
+                                    //    in one state restore (a per-sequence restore cannot be
+                                    //    used for the tail alone - it clears the front first)
+                                    if (cu_ok && dft_tail_ok) {
+                                        bool merged_ok = false;
+                                        const size_t nf = llama_state_seq_get_size_ext(ctx_dft, slot->id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                                        std::vector<uint8_t> dft_front;
+                                        if (nf > 0) {
+                                            dft_front.resize(nf);
+                                            if (llama_state_seq_get_data_ext(ctx_dft, dft_front.data(), nf, slot->id, LLAMA_STATE_SEQ_FLAGS_NONE) == nf) {
+                                                std::vector<uint8_t> merged;
+                                                if (merge_draft_state_blobs(dft_front, dft_tail, merged)) {
+                                                    merged_ok = llama_state_seq_set_data_ext(ctx_dft, merged.data(), merged.size(), slot->id, LLAMA_STATE_SEQ_FLAGS_NONE) == merged.size();
+                                                }
+                                            }
+                                        }
+                                        if (merged_ok) {
+                                            const llama_pos pm = llama_memory_seq_pos_min(mem_dft, slot->id);
+                                            const llama_pos px = llama_memory_seq_pos_max(mem_dft, slot->id);
+                                            if (pm != 0 || px != (llama_pos) (n_slot_tokens - 1)) {
+                                                SLT_WRN(*slot, "draft catch-up: merged draft state holds pos %d..%d, expected 0..%d\n", pm, px, n_slot_tokens - 1);
+                                                merged_ok = false;
+                                            }
+                                        }
+                                        if (!merged_ok) {
+                                            // leave the draft cold (empty): the hook
+                                            // re-accumulates from the current position and
+                                            // the next restore catches up again
+                                            llama_memory_seq_rm(mem_dft, slot->id, -1, -1);
+                                            SLT_WRN(*slot, "%s", "draft catch-up: failed to merge the re-primed front with the restored tail - the draft was left cold\n");
+                                            cu_ok = false;
+                                        }
+                                    }
+                                    // 7) restore the recurrent state and the spec stash - always,
                                     //    even when the recompute failed, so the target is left
                                     //    exactly as the restore left it
                                     if (st_saved_ok &&
