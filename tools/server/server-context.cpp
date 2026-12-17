@@ -1457,25 +1457,34 @@ private:
         // from the initial state. nothing has decoded on this context yet, so
         // the state is empty; if a warmup advanced it anyway, clear the (fresh)
         // cache and re-capture
+        // state data layout: io_magic u32, seq_id u32, n_stream u32, cell_count u32, ...
         {
             const size_t n = llama_state_seq_get_size_ext(ctx_tgt, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-            if (n >= 4) {
+            if (n < 12) {
+                if (n > 0) {
+                    SRV_WRN("draft catch-up: unexpected empty recurrent state size %zu - catch-up will be unavailable\n", n);
+                }
+            } else {
                 std::vector<uint8_t> buf;
                 buf.resize(n);
-                if (llama_state_seq_get_data_ext(ctx_tgt, buf.data(), n, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == n) {
+                if (llama_state_seq_get_data_ext(ctx_tgt, buf.data(), n, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != n) {
+                    SRV_WRN("%s", "draft catch-up: failed to read the empty recurrent state - catch-up will be unavailable\n");
+                } else {
                     uint32_t cell_count = 0;
-                    std::memcpy(&cell_count, buf.data(), 4);
+                    std::memcpy(&cell_count, buf.data() + 12, 4);
                     if (cell_count != 0) {
                         llama_memory_seq_rm(llama_get_memory(ctx_tgt), 0, -1, -1);
                         const size_t n2 = llama_state_seq_get_size_ext(ctx_tgt, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         if (n2 == n &&
                             llama_state_seq_get_data_ext(ctx_tgt, buf.data(), n2, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == n2) {
-                            std::memcpy(&cell_count, buf.data(), 4);
+                            std::memcpy(&cell_count, buf.data() + 12, 4);
                         }
                     }
                     if (cell_count == 0) {
                         dft_catchup_clear_state = std::move(buf);
-                        SRV_DBG("%s", "draft catch-up: captured the empty recurrent state payload\n");
+                        SRV_INF("draft catch-up: captured the empty recurrent state payload (%zu bytes)\n", n);
+                    } else {
+                        SRV_WRN("draft catch-up: recurrent state not empty after clear (cells=%u) - catch-up will be unavailable\n", cell_count);
                     }
                 }
             }
