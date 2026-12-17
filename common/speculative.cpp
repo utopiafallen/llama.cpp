@@ -2265,8 +2265,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         if (n_tokens > n_batch_tgt) {
-            // the h_nextn rows are indexed by batch offset - an oversized
-            // batch would write past the device buffer (debug-only before)
+            // the h_nextn rows are indexed by batch offset - fail the draft
+            // write gracefully and account it instead of aborting the whole
+            // server (the GGML_ASSERT here used to)
             SPC_ERR("target batch %d exceeds the h_nextn buffer of %d rows - skipping the draft write\n",
                     n_tokens, n_batch_tgt);
             return false;
