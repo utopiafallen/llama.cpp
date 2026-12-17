@@ -215,6 +215,10 @@ struct common_speculative_impl {
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+
+    // (optional) report and reset the accumulated draft-state health counters
+    // (see common_speculative_draft_health in speculative.h)
+    virtual void draft_health(llama_seq_id /*seq_id*/, common_speculative_draft_health & /*health*/) {}
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -1990,6 +1994,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<int>                i_last;
     std::vector<std::vector<float>> chain_h;
 
+    // draft-state health accounting: a failed llama_process on the draft
+    // context drops that batch's draft KV cells (a permanent interior hole
+    // that degrades the MTP proposals for the whole conversation); a failed
+    // proposal step only loses that step's draft. reported and reset by
+    // draft_health() (task begin and slot save)
+    std::vector<int32_t>   n_dft_kv_fail;   // [n_seq]
+    std::vector<int32_t>   n_dft_prop_fail; // [n_seq]
+    std::vector<llama_pos> pos_dft_kv_lo;   // [n_seq] -1 if none
+    std::vector<llama_pos> pos_dft_kv_hi;   // [n_seq] -1 if none
+
     // target h rows on the device (llama_set_embeddings_nextn_dev): the catch-up in process() reads row k - 1 of the last
     // target decode in place, and row n_batch_tgt + seq_id for the first token of seq_id, uploaded from pending_h
     // pending_h stays on the host: process() and accept() fetch it before the next target decode overwrites the rows
@@ -2065,6 +2079,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
 
+        n_dft_kv_fail.assign(n_seq, 0);
+        n_dft_prop_fail.assign(n_seq, 0);
+        pos_dft_kv_lo.assign(n_seq, -1);
+        pos_dft_kv_hi.assign(n_seq, -1);
+
         i_last.assign(n_seq, -1);
         i_batch_beg.assign(n_seq, -1);
         i_batch_end.assign(n_seq, -1);
@@ -2104,9 +2123,46 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         backend_chains.clear();
     }
 
+    void record_kv_fail(llama_seq_id seq_id, llama_pos pos) {
+        n_dft_kv_fail[seq_id]++;
+        if (pos_dft_kv_lo[seq_id] < 0 || pos < pos_dft_kv_lo[seq_id]) {
+            pos_dft_kv_lo[seq_id] = pos;
+        }
+        if (pos > pos_dft_kv_hi[seq_id]) {
+            pos_dft_kv_hi[seq_id] = pos;
+        }
+    }
+
+    void draft_health(llama_seq_id seq_id, common_speculative_draft_health & health) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        health.n_kv_fail   = n_dft_kv_fail[seq_id];
+        health.n_prop_fail = n_dft_prop_fail[seq_id];
+        health.pos_kv_lo   = pos_dft_kv_lo[seq_id];
+        health.pos_kv_hi   = pos_dft_kv_hi[seq_id];
+        n_dft_kv_fail[seq_id]   = 0;
+        n_dft_prop_fail[seq_id] = 0;
+        pos_dft_kv_lo[seq_id]   = -1;
+        pos_dft_kv_hi[seq_id]   = -1;
+    }
+
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
+
+        // report and reset the previous task's draft-state failures
+        {
+            common_speculative_draft_health h;
+            draft_health(seq_id, h);
+            if (h.n_kv_fail > 0) {
+                SPC_WRN("seq %d: %d draft process failure(s) at pos %d..%d since the last report - the draft KV carries holes there (MTP degraded for this conversation)\n",
+                        (int) seq_id, h.n_kv_fail, (int) h.pos_kv_lo, (int) h.pos_kv_hi);
+            }
+            if (h.n_prop_fail > 0) {
+                SPC_WRN("seq %d: %d draft proposal failure(s) since the last report\n", (int) seq_id, h.n_prop_fail);
+            }
+        }
 
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
@@ -2121,6 +2177,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     "process() hook may not have run on every prefill ubatch "
                     "(need_embd / output flag on every prompt position?). "
                     "Drafts may degrade.\n",
+                    (int) pos_max, N - 1);
+        }
+        if (pos_max > N - 1 && !is_mem_shared) {
+            // the draft KV extends beyond the prompt: every subsequent draft
+            // write lands below seq_pos_max and fails the position check -
+            // the MTP is stuck until the context is re-primed
+            SPC_WRN("ctx_dft pos_max=%d > N-1=%d - the draft KV extends beyond the prompt - "
+                    "every draft write will fail the position check (MTP stuck until the context is re-primed)\n",
                     (int) pos_max, N - 1);
         }
     }
@@ -2151,6 +2215,32 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        // the h-row pairing below assumes each sequence's tokens form a
+        // contiguous range of the batch (row k - 1 is the previous token of
+        // the same sequence); an interleaved layout would pair rows across
+        // sequences and silently corrupt the draft state
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (i_batch_beg[seq_id] < 0) {
+                continue;
+            }
+            for (int32_t k = i_batch_beg[seq_id]; k <= i_batch_end[seq_id]; ++k) {
+                if (batch_in.tokens[k].seq_id != seq_id) {
+                    SPC_ERR("interleaved sequences in the target batch (seq %d at index %d) - "
+                            "the draft h-row pairing would be corrupted, skipping the draft write\n",
+                            (int) seq_id, k);
+                    return false;
+                }
+            }
+        }
+
+        if (n_tokens > n_batch_tgt) {
+            // the h_nextn rows are indexed by batch offset - an oversized
+            // batch would write past the device buffer (debug-only before)
+            SPC_ERR("target batch %d exceeds the h_nextn buffer of %d rows - skipping the draft write\n",
+                    n_tokens, n_batch_tgt);
+            return false;
+        }
+
         auto * ctx_tgt = this->params.ctx_tgt;
         auto * ctx_dft = this->params.ctx_dft;
 
@@ -2167,7 +2257,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             //                                                       ^--- this is a problem
             // TODO:this is generally true, but would be nice to assert it
             if (dev_rows) {
-                GGML_ASSERT(n_tokens <= n_batch_tgt && "the target batch exceeds the h_nextn device buffer");
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                     if (i_batch_beg[seq_id] >= 0) {
                         llama_set_embeddings_nextn_rows(ctx_tgt, n_batch_tgt + seq_id, 1, pending_h[seq_id].data());
@@ -2218,6 +2307,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 if (rc != 0) {
                     SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
                             head, (int) rc, (int) batch_in.tokens[0].pos[0]);
+                    // the batch's draft cells are dropped - a permanent hole in
+                    // the draft KV that degrades MTP for the whole conversation
+                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                        if (i_batch_beg[seq_id] >= 0) {
+                            record_kv_fail(seq_id, batch_in.tokens[i_batch_beg[seq_id]].pos[0]);
+                            record_kv_fail(seq_id, batch_in.tokens[i_batch_end[seq_id]].pos[0]);
+                        }
+                    }
                     ok = false;
                     break;
                 }
@@ -2337,6 +2434,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
             if (ret != 0) {
                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (drafting[seq_id]) {
+                        n_dft_prop_fail[seq_id]++;
+                    }
+                }
                 break;
             }
 
@@ -3739,6 +3841,27 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
 
     for (auto & impl : spec->impls) {
         impl->set_state(seq_id, data);
+    }
+}
+
+void common_speculative_get_draft_health(common_speculative * spec, llama_seq_id seq_id, common_speculative_draft_health & health) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    for (auto & impl : spec->impls) {
+        common_speculative_draft_health h;
+        impl->draft_health(seq_id, h);
+        health.n_kv_fail   += h.n_kv_fail;
+        health.n_prop_fail += h.n_prop_fail;
+        if (h.pos_kv_lo >= 0) {
+            if (health.pos_kv_lo < 0 || h.pos_kv_lo < health.pos_kv_lo) {
+                health.pos_kv_lo = h.pos_kv_lo;
+            }
+            if (h.pos_kv_hi > health.pos_kv_hi) {
+                health.pos_kv_hi = h.pos_kv_hi;
+            }
+        }
     }
 }
 
