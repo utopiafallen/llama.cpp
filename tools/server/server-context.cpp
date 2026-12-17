@@ -4544,7 +4544,23 @@ private:
                                     std::vector<uint8_t> dft_tail;
                                     bool dft_tail_ok = false;
                                     if (cu_ok && dft_pos_max >= 0) {
-                                        if (llama_state_seq_get_size_ext(ctx_dft, slot->id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) > 0) {
+                                        // a pure-attention draft has no recurrent cells: the
+                                        // PARTIAL_ONLY blob then carries a zero cell count
+                                        // (the size alone is useless - the state wrapper
+                                        // header is present either way)
+                                        bool dft_recurrent = true;
+                                        const size_t pn = llama_state_seq_get_size_ext(ctx_dft, slot->id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                                        if (pn < 16) {
+                                            dft_recurrent = false;
+                                        } else {
+                                            std::vector<uint8_t> pbuf(pn);
+                                            if (llama_state_seq_get_data_ext(ctx_dft, pbuf.data(), pn, slot->id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == pn) {
+                                                uint32_t pcells = 0;
+                                                std::memcpy(&pcells, pbuf.data() + 12, 4);
+                                                dft_recurrent = pcells > 0;
+                                            }
+                                        }
+                                        if (dft_recurrent) {
                                             SLT_WRN(*slot, "%s", "draft catch-up aborted: the draft cache has recurrent cells - the front re-prime is not supported for this model\n");
                                             cu_ok = false;
                                         } else {
