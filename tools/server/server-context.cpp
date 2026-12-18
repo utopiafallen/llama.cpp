@@ -20,6 +20,8 @@
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "../../src/llama-io.h"  // seq_diff_hash_state + llama_io_read_prefetch
 #include "../../src/llama-mmap.h" // llama_file: second read-only handle for the prefetch worker
+#include "../../src/llama-memory.h"  // llama_memory_i::diff_kv_cache
+#include "../../src/llama-kv-cache.h" // llama_kv_cache::seq_pos_min
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -4033,7 +4035,7 @@ private:
                         (int) dft_min, (int) dft_max, n_cells, (int) tgt_min, (int) tgt_max);
                 const int32_t n_holes = (int32_t) (dft_max - dft_min + 1) - (int32_t) n_cells;
                 if (dft_min > tgt_min) {
-                    SLT_WRN(slot, "draft state is incomplete: missing the first %d positions (front gap) - the draft catch-up re-primes it at the next restore\n",
+                    SLT_WRN(slot, "draft state is incomplete: missing the first %d positions (front gap) - MTP degrades until the context is re-primed\n",
                             (int) (dft_min - tgt_min));
                 }
                 if (dft_max < tgt_max) {
