@@ -65,7 +65,7 @@ struct server_prompt {
     // n_past == 0 without a checkpoint means that nothing can be reused
     server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min, bool has_draft) const;
 
-    int32_t get_shareable_prefix(const server_tokens & input, bool exact) const;
+    int32_t get_shareable_prefix(const server_tokens & input, bool exact, bool has_draft) const;
 };
 
 struct server_prompt_data {
@@ -267,6 +267,9 @@ struct server_slot_sched {
 
     // the memory can only be copied as a whole: the donor must end a batch exactly at the end of the shared tokens
     bool donor_exact = false;
+
+    // a draft context exists: a shared checkpoint without draft state would desync it
+    bool donor_has_draft = false;
 
     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;

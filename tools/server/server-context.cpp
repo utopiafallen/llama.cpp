@@ -1776,6 +1776,7 @@ private:
 
             can_share_prompt = reason == nullptr;
             slot_sched.donor_exact = share_prompt_exact;
+            slot_sched.donor_has_draft = ctx_dft != nullptr;
 
             if (can_share_prompt) {
                 SRV_INF("prompt sharing between slots is enabled%s\n", share_prompt_exact ? " (copy at the end of the shared tokens only)" : "");
@@ -2132,7 +2133,7 @@ private:
         }
 
         // the cached tokens are kept only if the adapters do not change
-        const int32_t n_have = are_lora_equal(slot.lora, task_loras) ? slot.prompt.get_shareable_prefix(task.tokens, share_prompt_exact) : 0;
+        const int32_t n_have = are_lora_equal(slot.lora, task_loras) ? slot.prompt.get_shareable_prefix(task.tokens, share_prompt_exact, ctx_dft != nullptr) : 0;
 
         return slot_sched.select_donor(infos, task, slot.id, n_have);
     }
@@ -2156,7 +2157,7 @@ private:
                 (donor.state == SLOT_STATE_WAIT_OTHER || donor.state == SLOT_STATE_STARTED || donor.state == SLOT_STATE_PROCESSING_PROMPT);
 
             const int32_t n_donor = same_task && are_lora_equal(donor.lora, slot.lora)
-                ? donor.prompt.get_shareable_prefix(slot.task->tokens, share_prompt_exact) : 0;
+                ? donor.prompt.get_shareable_prefix(slot.task->tokens, share_prompt_exact, ctx_dft != nullptr) : 0;
 
             const bool past_split = donor.state == SLOT_STATE_PROCESSING_PROMPT && donor.prompt.n_tokens() > slot.n_tokens_donor;
             if (is_pending && n_donor < slot.n_tokens_donor && !past_split) {
@@ -2167,7 +2168,7 @@ private:
                 continue;
             }
 
-            const int32_t n_have = slot.prompt.get_shareable_prefix(slot.task->tokens, share_prompt_exact);
+            const int32_t n_have = slot.prompt.get_shareable_prefix(slot.task->tokens, share_prompt_exact, ctx_dft != nullptr);
 
             if (n_donor > n_have) {
                 SLT_INF(slot, "copying the first %d tokens of the prompt from slot %d (n_have = %d, n_wait = %d)\n", n_donor, donor.id, n_have, slot.n_tokens_donor);

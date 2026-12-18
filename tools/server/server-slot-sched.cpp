@@ -1077,7 +1077,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     return { ret->id, update_cache };
 }
 
-int32_t server_prompt::get_shareable_prefix(const server_tokens & input, bool exact) const {
+int32_t server_prompt::get_shareable_prefix(const server_tokens & input, bool exact, bool has_draft) const {
     const int32_t n = tokens.get_common_prefix(input);
     const bool has_new_tokens = n < (int32_t) input.size();
     if (!exact || n == 0 || (n == n_tokens() && has_new_tokens)) {
@@ -1085,7 +1085,7 @@ int32_t server_prompt::get_shareable_prefix(const server_tokens & input, bool ex
     }
 
     // the live state is past the split, only a checkpoint can be shared
-    return get_reuse(n, has_new_tokens, 0, INT32_MAX).n_past;
+    return get_reuse(n, has_new_tokens, 0, INT32_MAX, has_draft).n_past;
 }
 
 server_slot_donor server_slot_sched::select_donor(const std::vector<server_slot_info> & slots, const server_task & task, int id_slot, int32_t n_have) const {
@@ -1099,7 +1099,7 @@ server_slot_donor server_slot_sched::select_donor(const std::vector<server_slot_
         }
 
         // what the slot has now, and what it has once its prompt is processed
-        const int32_t n_done = slot.prompt->get_shareable_prefix(task.tokens, donor_exact);
+        const int32_t n_done = slot.prompt->get_shareable_prefix(task.tokens, donor_exact, donor_has_draft);
         int32_t       n_cur  = slot.task->tokens.get_common_prefix(task.tokens);
 
         if (donor_exact) {
