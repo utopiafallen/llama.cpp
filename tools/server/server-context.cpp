@@ -4062,9 +4062,9 @@ private:
             }
         }
 
-        std::unique_ptr<slot_save_file> file;
+        std::unique_ptr<llama_file> file;
         try {
-            file = slot_save_file::open_rw(filepath);
+            file = std::make_unique<llama_file>(filepath.c_str(), "rb+");
         } catch (const std::exception &) {
             SLT_WRN(slot, "failed to open '%s' for the draft state appendix\n", filepath.c_str());
             return false;
@@ -4082,33 +4082,44 @@ private:
 
             // the section size is fixed by its content
             const size_t section_size = 2 * sizeof(uint32_t) + 2 * sizeof(uint64_t) + data_dft.size() + data_spec.size();
-            const uint32_t magic   = SLOT_DRAFT_MAGIC;
-            const uint32_t version = SLOT_DRAFT_VERSION;
-            const uint64_t len_dft  = data_dft.size();
-            const uint64_t len_spec = data_spec.size();
-            auto w = [&](const void * p, size_t n) {
-                if (!file->write_all(p, n)) {
-                    throw std::runtime_error("write failed");
-                }
-            };
-            if (!file->seek(dft_base)) {
-                throw std::runtime_error("seek failed");
-            }
-            w(&magic, sizeof(magic));
-            w(&version, sizeof(version));
-            w(&len_dft, sizeof(len_dft));
-            if (!data_dft.empty()) {
-                w(data_dft.data(), data_dft.size());
-            }
-            w(&len_spec, sizeof(len_spec));
-            if (!data_spec.empty()) {
-                w(data_spec.data(), data_spec.size());
-            }
-            // last write of the file: drop any stale tail past the section
+            // size the file first: the write never extends it, and a failed
+            // resize leaves the previous section intact
             if (!file->resize(dft_base + section_size)) {
                 SLT_WRN(slot, "failed to resize '%s' for the draft state appendix\n", filepath.c_str());
                 return false;
             }
+            // the unbuffered handle needs a sector-aligned position, length
+            // and source buffer: the ring worker sends the aligned middle
+            // through it and the unaligned head and tail through the
+            // buffered handle, fully buffered when the raw handle is
+            // unsupported. the headroom below lets the section start at a
+            // source offset that matches dft_base modulo the alignment,
+            // which the split requires
+            file->open_raw_write();
+            const size_t A = file->raw_alignment();
+            std::vector<uint8_t> buf(section_size + 2 * A);
+            const size_t off = (A > 1) ? (((dft_base % A) - ((size_t) buf.data() % A) + A) % A) : 0;
+            const uint32_t magic   = SLOT_DRAFT_MAGIC;
+            const uint32_t version = SLOT_DRAFT_VERSION;
+            const uint64_t len_dft  = data_dft.size();
+            const uint64_t len_spec = data_spec.size();
+            uint8_t * q = buf.data() + off;
+            memcpy(q, &magic, sizeof(magic)); q += sizeof(magic);
+            memcpy(q, &version, sizeof(version)); q += sizeof(version);
+            memcpy(q, &len_dft, sizeof(len_dft)); q += sizeof(len_dft);
+            if (!data_dft.empty()) {
+                memcpy(q, data_dft.data(), data_dft.size()); q += data_dft.size();
+            }
+            memcpy(q, &len_spec, sizeof(len_spec)); q += sizeof(len_spec);
+            if (!data_spec.empty()) {
+                memcpy(q, data_spec.data(), data_spec.size()); q += data_spec.size();
+            }
+            GGML_ASSERT(q == buf.data() + off + section_size);
+            // one job for the whole section: LLAMA_SLOT_SAVE_PREFETCH=0
+            // keeps the synchronous path
+            llama_io_write_prefetch wpipe(*file);
+            wpipe.push(dft_base, section_size, buf.data() + off);
+            wpipe.finish(); // rethrows the first write error
             n_written = section_size;
         } catch (const std::exception & e) {
             SLT_WRN(slot, "failed to write the draft state to '%s': %s\n", filepath.c_str(), e.what());
