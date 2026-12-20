@@ -3241,11 +3241,11 @@ private:
     }
 
     // serialize one checkpoint into a zero-padded record of record_size bytes
-    static void ckpt_serialize_record(const common_prompt_checkpoint & ckpt, size_t record_size, std::vector<uint8_t> & out) {
-        out.assign(record_size, 0);
+    static void ckpt_serialize_record(const common_prompt_checkpoint & ckpt, size_t record_size, uint8_t * out) {
+        memset(out, 0, record_size);
         size_t o = 0;
         auto put = [&](const void * p, size_t n) {
-            memcpy(out.data() + o, p, n);
+            memcpy(out + o, p, n);
             o += n;
         };
         put(&ckpt.n_tokens, 8);
@@ -3254,6 +3254,14 @@ private:
         uint64_t n = ckpt.data_tgt.size();  put(&n, 8);  if (n) { put(ckpt.data_tgt.data(), n); }
         n = ckpt.data_dft.size();           put(&n, 8);  if (n) { put(ckpt.data_dft.data(), n); }
         n = ckpt.data_spec.size();          put(&n, 8);  if (n) { put(ckpt.data_spec.data(), n); }
+    }
+
+    // the pointer form lets the caller place the record at an offset that
+    // matches its file position modulo the raw alignment, which the
+    // unbuffered write split requires
+    static void ckpt_serialize_record(const common_prompt_checkpoint & ckpt, size_t record_size, std::vector<uint8_t> & out) {
+        out.resize(record_size);
+        ckpt_serialize_record(ckpt, record_size, out.data());
     }
 
     // parse a fixed-size record; false if a length prefix runs past the record
@@ -3498,17 +3506,26 @@ private:
             // next records
             seq_diff_hash_state hstate;
             hstate.init(seq_diff_hash_state::algo_t::XXH3);
-            std::vector<uint8_t> rec;
+            // the sector-aligned middles of the record chunks go through an
+            // unbuffered handle so the big writes bypass the file cache; the
+            // unaligned head/tail stay on the buffered one (open falls back
+            // to buffered I/O when unsupported). the record buffer carries
+            // headroom so each record can start at an offset that matches
+            // its file position modulo the alignment, which the split needs
+            std::unique_ptr<llama_file> wfile = std::make_unique<llama_file>(filepath.c_str(), "r+b");
+            wfile->open_raw_write();
+            const size_t raw_A = wfile->raw_alignment();
+            std::vector<uint8_t> rec((size_t) record_size + 2 * raw_A);
             std::vector<uint64_t> new_tbl((size_t) n_max * n_chunks, 0);
             size_t n_dirty = 0;
-            std::unique_ptr<llama_file> wfile = std::make_unique<llama_file>(filepath.c_str(), "r+b");
             llama_io_write_prefetch wpipe(*wfile);
 
             for (size_t i = 0; i < count; ++i) {
                 const common_prompt_checkpoint * ckpt = cks[i];
-                ckpt_serialize_record(*ckpt, record_size, rec);
                 const uint32_t s = (uint32_t) slots[i];
                 const size_t rec_off = slot_off + (size_t) s * record_size;
+                const size_t o = (raw_A > 1) ? (((rec_off % raw_A) - ((size_t) rec.data() % raw_A) + raw_A) % raw_A) : 0;
+                ckpt_serialize_record(*ckpt, record_size, rec.data() + o);
                 // in-flight jobs of this record: the record buffer is
                 // reused on the next iteration, so every job of it must be
                 // on disk before the re-serialize
@@ -3516,7 +3533,7 @@ private:
                 for (size_t j = 0; j < n_chunks; ++j) {
                     const size_t off = (size_t) j * SLOT_CKPT_CHUNK_SIZE;
                     const size_t len = std::min(SLOT_CKPT_CHUNK_SIZE, (size_t) record_size - off);
-                    const uint64_t h = ckpt_chunk_hash(rec.data() + off, len);
+                    const uint64_t h = ckpt_chunk_hash(rec.data() + o + off, len);
                     new_tbl[(size_t) s * n_chunks + j] = h;
                     if (diff && h == old_tbl[(size_t) s * n_chunks + j]) {
                         continue;
@@ -3527,7 +3544,7 @@ private:
                         wpipe.wait_ready(pend.front());
                         pend.erase(pend.begin());
                     }
-                    pend.push_back(wpipe.push(rec_off + off, len, rec.data() + off));
+                    pend.push_back(wpipe.push(rec_off + off, len, rec.data() + o + off));
                     n_dirty += len;
                 }
                 for (const uint64_t h : pend) {
