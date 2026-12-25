@@ -317,25 +317,24 @@ static mkl_fa_kv_desc mkl_fa_make_desc(const ggml_tensor * T, bool interleaved) 
     return d;
 }
 
-// Dequant one KV-head chunk from the per-head SoA Q8_0 rows into dense
+// Dequant one KV-head chunk from the root-row SoA Q8_0 rows into dense
 // [this_chunk x D] f16. View position p sits on physical row row_base + p;
-// head segments are hd_bytes apart, each [D int8 qs][D/32 half scales].
+// the row holds dense qs for all heads (head ikvh at ikvh*D) followed by
+// one trailing scale region [row_ne/32 half scales], head-major.
 static void mkl_fa_dequant_q8_soa(
     dpct::queue_ptr stream, const char * kv, sycl::half * out,
     int64_t row_base, int ikvh, int chunk_start, int this_chunk,
     int64_t D, int64_t row_ne) {
     const int64_t blk = D / QK8_0;                   // blocks per head
-    const int64_t hd  = QK8_0 * blk + 2 * blk;       // segment bytes
     const int64_t row_stride = row_ne + 2 * (row_ne / QK8_0);
     stream->parallel_for(sycl::range<2>((size_t)this_chunk, (size_t)blk),
         [=](sycl::item<2> it) {
             const int64_t r = it.get_id(0);
             const int64_t b = it.get_id(1);
-            const char * seg = kv
-                + (row_base + (int64_t)chunk_start + r) * row_stride
-                + (int64_t)ikvh * hd;
-            const sycl::half sc = *(const sycl::half *) (seg + QK8_0 * blk + 2 * b);
-            const int8_t * qs = (const int8_t *) (seg + b * QK8_0);
+            const char * row = kv
+                + (row_base + (int64_t)chunk_start + r) * row_stride;
+            const sycl::half sc = *(const sycl::half *) (row + row_ne + 2 * (ikvh * blk + b));
+            const int8_t * qs = (const int8_t *) (row + ikvh * D + b * QK8_0);
             sycl::half * dst = out + r * D + b * QK8_0;
             for (int e = 0; e < QK8_0; e++) {
                 dst[e] = (sycl::half) ((float) qs[e] * (float) sc);

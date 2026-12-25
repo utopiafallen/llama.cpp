@@ -39,7 +39,7 @@ using xmp_g_i8  = sycl::multi_ptr<int8_t,  sycl::access::address_space::global_s
 // MQ query positions are batched into M XMX rows: row r = (q = r/GQA, qi = r%GQA), packed
 // densely. M >= GQA*MQ always holds (decode M = gqa, verify M = 16), so the storage row
 // stride is M and full-tile joint_matrix_store writes never cross block bounds.
-// D is fixed at 256 by the dispatch gate; SPLIT/MQ are compile-time.
+// D is the per-head dim (128 or 256, dispatch-gated); SPLIT/MQ are compile-time.
 // QK^T goes through dual-plane int8 XMX (K = 32 = one SoA 32-dim block, no zero padding):
 // Q = s_row*(qhi + qlo/16), ~15-bit effective Q, in the two int8 A8g planes; K stays
 // bit-exact to the SoA cache. Per 32-dim block: hi/lo int32 mads per tile, and the f32
@@ -47,10 +47,13 @@ using xmp_g_i8  = sycl::multi_ptr<int8_t,  sycl::access::address_space::global_s
 // joint_matrix_apply - no int32->f32 copy). The row scale sQg is applied on the single
 // per-chunk C round-trip. Only error vs f16 QK: the Q quantization (~1e-3 logit,
 // invisible at production sampling temperature).
+// SoA layout is the root-row one (set_rows_sycl_q8_0_soa): a row of root_ne0 dims holds
+// [root_ne0 qs][root_ne0/32 half scales], heads packed inside the row at head*D qs and
+// their scales at root_ne0 + 2*(head*D/32 + blk). root_ne0 is the root tensor ne[0].
 // NOTE: joint_matrix_apply lambdas must take elements BY REFERENCE and mutate in place
 // (x += ...); the return value is discarded (sycl_ext_oneapi_matrix spec). A by-value
 // lambda that returns is a silent no-op.
-template <int M, int GQA, int SPLIT, int MQ>
+template <int D, int M, int GQA, int SPLIT, int MQ>
 static void xmx_decode_main(
         const sycl::half * __restrict__ mask,
         void * __restrict__ partial_O, // f32 partial
@@ -58,14 +61,14 @@ static void xmx_decode_main(
         float * __restrict__ partial_l,
         const char  * __restrict__ K_q8,
         const char  * __restrict__ V_q8,
-        const int8_t * __restrict__ A8g, // [n_wg_heads][2 tiles][8 blk][8 rows][32] int8 Q codes
-        const float  * __restrict__ sQg, // [n_wg_heads][16 rows][8 blk] f32 Q block scales
+        const int8_t * __restrict__ A8g, // [n_wg_heads][2 tiles][D/32 blk][8 rows][32] int8 Q codes
+        const float  * __restrict__ sQg, // [n_wg_heads][16 rows][D/32 blk] f32 Q block scales
         const int n_kv, const int n_kv_heads, const int n_q_heads,
         const int k_pos_stride_b, const int v_pos_stride_b,
         const int mask_head_stride, const int mask_ne1,
         const float scale, const int gqa_r, const int n_hg, // real GQA ratio and head-groups per kv head (1 = dense)
+        const int root_ne0,
         const sycl::nd_item<3> & it) {
-    constexpr int D    = 256;
     constexpr int ROWS = GQA * MQ; // live rows
     const int split   = it.get_group(0);
     const int kv_head = it.get_group(1);
@@ -108,22 +111,23 @@ static void xmx_decode_main(
     // 2. QK^T: scores = Q @ K^T, per 16-pos chunk
     for (int c = 0; c < SPLIT/16; c++) {
         const char * k_row = K_q8 + (pos_base + c*16 + lane)*k_pos_stride_b;
-        // per-head segment: [D qs][D/32 half scales]; scales start at seg_start + D
-        sycl::vec<sycl::half, 8> k_scv = *(const sycl::vec<sycl::half, 8> *)(k_row + kv_real*(D + 16) + D);
+        // root-row SoA: scales sit after the whole row's qs, head-major:
+        // row + root_ne0 + 2*(kv_real*D/32 + blk)
+        sycl::vec<sycl::half, D/32> k_scv = *(const sycl::vec<sycl::half, D/32> *)(k_row + root_ne0 + 2*(kv_real*(D/32)));
         const char * k_blk = K_q8 + (pos_base + c*16)*k_pos_stride_b;
         mx::joint_matrix_fill(sg, Csc[0], 0.0f);
         mx::joint_matrix_fill(sg, Csc[1], 0.0f);
-        for (int blk = 0; blk < 8; blk++) {
+        for (int blk = 0; blk < D/32; blk++) {
             const int dim0 = blk * 32;
             const float sk   = (float) k_scv[blk];
             const float sk16 = (float) k_scv[blk] * 0.0625f;
             // B is tile-invariant (both tiles share the same K tile): load once per block
-            mx::joint_matrix_load(sg, B8, xmp_g_i8((int8_t *)(k_blk + kv_real*(D + 16) + dim0)), k_pos_stride_b);
+            mx::joint_matrix_load(sg, B8, xmp_g_i8((int8_t *)(k_blk + kv_real*D + dim0)), k_pos_stride_b);
             #pragma unroll
             for (int tile = 0; tile < 2; tile++) {
-                int8_t * ah = (int8_t *)(A8g + (size_t) kv_head*8192 + (tile*8 + blk)*256);
+                int8_t * ah = (int8_t *)(A8g + (size_t) kv_head*(D*32) + (tile*(D/32) + blk)*256);
                 mx::joint_matrix_load(sg, A8, xmp_g_i8(ah), 32);
-                mx::joint_matrix_load(sg, A8l, xmp_g_i8(ah + 4096), 32);
+                mx::joint_matrix_load(sg, A8l, xmp_g_i8(ah + D*16), 32);
                 mx::joint_matrix_fill(sg, C8[tile], 0);
                 mx::joint_matrix_fill(sg, C8l[tile], 0);
                 mx::joint_matrix_mad(sg, C8[tile], A8, B8, C8[tile]);
@@ -194,9 +198,10 @@ static void xmx_decode_main(
         const int dim0 = dc * 16;
         for (int c = 0; c < SPLIT/16; c++) {
             const char * v_row = V_q8 + (pos_base + c*16 + lane)*v_pos_stride_b;
-            const int8_t * qs = (const int8_t *)(v_row + kv_real*(D + 16) + dim0);
+            // root-row SoA: head qs at kv_real*D; scales after the row's qs, head-major
+            const int8_t * qs = (const int8_t *)(v_row + kv_real*D + dim0);
             const sycl::vec<int8_t, 16> qv = *(const sycl::vec<int8_t, 16> *)qs;
-            const sycl::vec<sycl::half, 8> v_scv = *(const sycl::vec<sycl::half, 8> *)(v_row + kv_real*(D + 16) + D);
+            const sycl::vec<sycl::half, D/32> v_scv = *(const sycl::vec<sycl::half, D/32> *)(v_row + root_ne0 + 2*(kv_real*(D/32)));
             const float s = (float) v_scv[dc/2];
             #pragma unroll
             for (int d = 0; d < 16; d++) {
@@ -349,7 +354,10 @@ bool ggml_sycl_flash_attn_ext_xmx_decode_supported(int device, const ggml_tensor
     if (logit_softcap != 0.0f) {
         return false;
     }
-    if (K->ne[0] != 256) {
+    if (K->ne[0] != 128 && K->ne[0] != 256) {
+        return false;
+    }
+    if (V->ne[0] != K->ne[0]) {
         return false;
     }
     const int gqa = (int) (Q->ne[2] / K->ne[2]);
@@ -372,6 +380,7 @@ void ggml_sycl_flash_attn_ext_xmx_decode(ggml_backend_sycl_context & ctx, ggml_t
     const ggml_tensor * mask = dst->src[3];
 
     const int D            = (int) K->ne[0];
+    const int root_ne0     = (int) ggml_sycl_root_tensor(K)->ne[0];
     const int n_kv         = (int) K->ne[1];
     const int n_kv_heads   = (int) K->ne[2];
     const int n_q_heads    = (int) Q->ne[2];
@@ -409,14 +418,14 @@ void ggml_sycl_flash_attn_ext_xmx_decode(ggml_backend_sycl_context & ctx, ggml_t
 
     const sycl::range<3> wg_local(1, 1, 16);
 
-    // int8 Q-code scratch per (virtual) kv head: [b][2 tiles][8 blk][8 rows][32] int8
+    // int8 Q-code scratch per (virtual) kv head: [b][2 tiles][D/32 blk][8 rows][32] int8
     // + per (row, blk) f32 scale. Row->(q, qh) mapping mirrors the dispatch shape.
     ggml_sycl_pool_alloc<int8_t> i8a_scratch(pool);
     ggml_sycl_pool_alloc<float> sQ_scratch(pool);
     const int i8_GQA = (MQ >= 3) ? 3 : gqa;
     const size_t n_b = (size_t) n_kv_heads * n_hg_l;
-    i8a_scratch.alloc(n_b * 2*8*8*32 * 2); // two planes: hi + lo
-    sQ_scratch.alloc(n_b * 16*8);
+    i8a_scratch.alloc(n_b * D * 32); // two planes: hi + lo, D*16 bytes each
+    sQ_scratch.alloc(n_b * 16 * (D/32));
     int8_t * A8_p = i8a_scratch.ptr;
     float * sQ_p = sQ_scratch.ptr;
 
@@ -440,10 +449,10 @@ void ggml_sycl_flash_attn_ext_xmx_decode(ggml_backend_sycl_context & ctx, ggml_t
                     s /= 127.0f;
                     if (s == 0.0f) s = 1.0f;
                 }
-                int8_t * base_h = A8_p + (size_t)b*8192 + (r >> 3)*2048;
-                int8_t * base_l = base_h + 4096;
+                int8_t * base_h = A8_p + (size_t)b*(D*32) + (r >> 3)*(D*8);
+                int8_t * base_l = base_h + D*16;
                 #pragma unroll
-                for (int blk = 0; blk < 8; blk++) {
+                for (int blk = 0; blk < D/32; blk++) {
                     sycl::vec<int8_t, 16> v0, v1, w0, w1;
                     if (live) {
                         #pragma unroll
@@ -472,36 +481,36 @@ void ggml_sycl_flash_attn_ext_xmx_decode(ggml_backend_sycl_context & ctx, ggml_t
     SYCL_CHECK(0);
 
     // M = XMX tile rows; the storage row stride in the partials = M
-    #define XMX_DECODE_DISPATCH(SPL) \
+    #define XMX_DECODE_DISPATCH(DCT, SPL) \
         if (MQ >= 3) { \
             switch (MQ) { \
-                case 3: XMX_DECODE_LAUNCH(16, 3, 3, SPL); break; \
-                case 4: XMX_DECODE_LAUNCH(16, 3, 4, SPL); break; \
-                case 5: XMX_DECODE_LAUNCH(16, 3, 5, SPL); break; \
+                case 3: XMX_DECODE_LAUNCH(DCT, 16, 3, 3, SPL); break; \
+                case 4: XMX_DECODE_LAUNCH(DCT, 16, 3, 4, SPL); break; \
+                case 5: XMX_DECODE_LAUNCH(DCT, 16, 3, 5, SPL); break; \
             } \
         } else if (MQ == 1) { \
             switch (gqa) { \
-                case 1: XMX_DECODE_LAUNCH(1, 1, 1, SPL); break; \
-                case 2: XMX_DECODE_LAUNCH(2, 2, 1, SPL); break; \
-                case 3: XMX_DECODE_LAUNCH(3, 3, 1, SPL); break; \
-                case 4: XMX_DECODE_LAUNCH(4, 4, 1, SPL); break; \
-                case 5: XMX_DECODE_LAUNCH(5, 5, 1, SPL); break; \
-                case 6: XMX_DECODE_LAUNCH(6, 6, 1, SPL); break; \
-                case 7: XMX_DECODE_LAUNCH(7, 7, 1, SPL); break; \
-                case 8: XMX_DECODE_LAUNCH(8, 8, 1, SPL); break; \
+                case 1: XMX_DECODE_LAUNCH(DCT, 1, 1, 1, SPL); break; \
+                case 2: XMX_DECODE_LAUNCH(DCT, 2, 2, 1, SPL); break; \
+                case 3: XMX_DECODE_LAUNCH(DCT, 3, 3, 1, SPL); break; \
+                case 4: XMX_DECODE_LAUNCH(DCT, 4, 4, 1, SPL); break; \
+                case 5: XMX_DECODE_LAUNCH(DCT, 5, 5, 1, SPL); break; \
+                case 6: XMX_DECODE_LAUNCH(DCT, 6, 6, 1, SPL); break; \
+                case 7: XMX_DECODE_LAUNCH(DCT, 7, 7, 1, SPL); break; \
+                case 8: XMX_DECODE_LAUNCH(DCT, 8, 8, 1, SPL); break; \
                 default: GGML_ABORT("xmx decode: unsupported gqa %d", gqa); \
             } \
         } else { \
             switch (gqa) { \
-                case 4: XMX_DECODE_LAUNCH(16, 4, 2, SPL); break; \
-                case 5: XMX_DECODE_LAUNCH(16, 5, 2, SPL); break; \
-                case 6: XMX_DECODE_LAUNCH(16, 6, 2, SPL); break; \
-                case 7: XMX_DECODE_LAUNCH(16, 7, 2, SPL); break; \
-                case 8: XMX_DECODE_LAUNCH(16, 8, 2, SPL); break; \
+                case 4: XMX_DECODE_LAUNCH(DCT, 16, 4, 2, SPL); break; \
+                case 5: XMX_DECODE_LAUNCH(DCT, 16, 5, 2, SPL); break; \
+                case 6: XMX_DECODE_LAUNCH(DCT, 16, 6, 2, SPL); break; \
+                case 7: XMX_DECODE_LAUNCH(DCT, 16, 7, 2, SPL); break; \
+                case 8: XMX_DECODE_LAUNCH(DCT, 16, 8, 2, SPL); break; \
                 default: GGML_ABORT("xmx decode verify: unsupported gqa %d", gqa); \
             } \
         }
-    #define XMX_DECODE_RUN(SPL) \
+    #define XMX_DECODE_RUN(DCT, SPL) \
         { \
             const int n_splits_l = (n_kv + SPL - 1) / SPL; \
             /* per-WG row stride in the partials: matches the kernel's M */ \
@@ -516,7 +525,7 @@ void ggml_sycl_flash_attn_ext_xmx_decode(ggml_backend_sycl_context & ctx, ggml_t
             pl.alloc(rows_l); \
             const sycl::range<3> wg_global_l(n_splits_l, n_kv_heads * n_hg_l, 16); \
             float * pm_p = pm.ptr; float * pl_p = pl.ptr; \
-            XMX_DECODE_DISPATCH(SPL) \
+            XMX_DECODE_DISPATCH(DCT, SPL) \
             { \
                 const sycl::range<3> c_local(1, 1, 16); \
                 /* two-phase: chunk the split range into independent merge streams */ \
@@ -542,19 +551,21 @@ void ggml_sycl_flash_attn_ext_xmx_decode(ggml_backend_sycl_context & ctx, ggml_t
             } \
         }
 
-    #define XMX_DECODE_LAUNCH(MM, GQACT, MQCT, SPLITCT) \
+    #define XMX_DECODE_LAUNCH(DCT, MM, GQACT, MQCT, SPLITCT) \
         stream->parallel_for(sycl::nd_range<3>(wg_global_l, wg_local), \
             [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] { \
-                xmx_decode_main<MM, GQACT, SPLITCT, MQCT>(m_h, pO_pv, pm_p, pl_p, K_q8_p, V_q8_p, A8_p, sQ_p, \
+                xmx_decode_main<DCT, MM, GQACT, SPLITCT, MQCT>(m_h, pO_pv, pm_p, pl_p, K_q8_p, V_q8_p, A8_p, sQ_p, \
                     n_kv, n_kv_heads, n_q_heads, k_pos_stride_b, v_pos_stride_b, \
-                    mask_head_stride, mask_ne1, scale, gqa, n_hg_l, it); \
+                    mask_head_stride, mask_ne1, scale, gqa, n_hg_l, root_ne0, it); \
             }); \
         SYCL_CHECK(0)
 
-    if (MQ == 1) {
-        XMX_DECODE_RUN(XMX_DECODE_SPLIT)
+    if (D == 128) {
+        if (MQ == 1) { XMX_DECODE_RUN(128, XMX_DECODE_SPLIT) } else { XMX_DECODE_RUN(128, XMX_VERIFY_SPLIT) }
+    } else if (D == 256) {
+        if (MQ == 1) { XMX_DECODE_RUN(256, XMX_DECODE_SPLIT) } else { XMX_DECODE_RUN(256, XMX_VERIFY_SPLIT) }
     } else {
-        XMX_DECODE_RUN(XMX_VERIFY_SPLIT)
+        GGML_ABORT("xmx decode: unsupported D %d", D);
     }
 
 #undef XMX_DECODE_DISPATCH

@@ -54,6 +54,11 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
         (sinks && sinks->type != GGML_TYPE_F32)) {
         return false;
     }
+    // DPAS reads packed AoS q8_0 blocks; the SoA cache layout is served by
+    // the XMX decode kernel (decode) and the dequant staging paths (prefill).
+    if (ggml_sycl_is_q8_0_soa(K) || ggml_sycl_is_q8_0_soa(V)) {
+        return false;
+    }
     if (!fattn_dpas_head_ok(K->ne[0]) || V->ne[0] != K->ne[0] || Q->ne[0] != K->ne[0]) {
         return false;
     }

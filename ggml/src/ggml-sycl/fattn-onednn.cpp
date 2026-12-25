@@ -251,27 +251,29 @@ catch (const std::exception & e) {
     return {};
 }
 
-// Dequantize a Q8_0 KV view in the per-head SoA layout to dense F16. Each physical row
-// (root ne[0] elements) holds head segments of [D int8 qs][D/32 half scales] (D + 16 bytes,
-// D = 256 here). `out` follows the view's logical element order: dim fastest, then
+// Dequantize a Q8_0 KV view in the per-row SoA layout to dense F16. Each physical row
+// (root ne[0] elements) holds dense int8 qs followed by one trailing scale region
+// [row_ne/32 half scales], heads packed inside the row at head*DKQ qs and
+// row_ne + 2*(head*DKQ/32 + blk) scales (see set_rows_sycl_q8_0_soa).
+// `out` follows the view's logical element order: dim fastest, then
 // position, then head -- the same order to_fp16_nc fills it with on the non-SoA paths.
 static void fattn_stage_q8_0_soa(const char * kv, sycl::half * out, const int64_t nelem, const int64_t row_ne, const int64_t n_pos, const int64_t n_heads, const int64_t offset_b, queue_ptr stream) {
     GGML_ASSERT(nelem % row_ne == 0);
-    const int64_t blk_per_hd = row_ne / (n_heads * QK8_0);   // blocks per head segment (8 for D = 256)
-    const int64_t hd_bytes   = QK8_0 * blk_per_hd + 16;     // segment: [D qs][D/32 half scales]
-    const int64_t row_stride = row_ne + 2 * (row_ne / QK8_0);
+    const int64_t blk_per_head = row_ne / (n_heads * QK8_0); // blocks per head (4 for D = 128)
+    const int64_t dkq          = blk_per_head * QK8_0;       // per-head dim
+    const int64_t row_stride   = row_ne + 2 * (row_ne / QK8_0);
     GGML_ASSERT(offset_b % row_stride == 0);
     stream->parallel_for(nelem / QK8_0, [=](int64_t b) {
         // Invert the view enumeration (dim fastest, then position, then head) to physical
-        // (row = position, head segment, block within head).
-        const int64_t dblk = b % blk_per_hd;
-        const int64_t rest = b / blk_per_hd;
+        // (row = position, head, block within head).
+        const int64_t dblk = b % blk_per_head;
+        const int64_t rest = b / blk_per_head;
         const int64_t p    = offset_b / row_stride + rest % n_pos;
         const int64_t h    = rest / n_pos;
-        const char * seg   = kv + p * row_stride + h * hd_bytes;
-        const sycl::half sc = *(const sycl::half *) (seg + QK8_0 * blk_per_hd + 2 * dblk);
+        const char * row   = kv + p * row_stride;
+        const sycl::half sc = *(const sycl::half *) (row + row_ne + 2 * (h * blk_per_head + dblk));
         const float s = (float) sc;
-        const int8_t * qs = (const int8_t *)(seg + dblk * QK8_0);
+        const int8_t * qs = (const int8_t *)(row + h * dkq + dblk * QK8_0);
         for (int e = 0; e < QK8_0; ++e) {
             out[b * QK8_0 + e] = (sycl::half)((float) qs[e] * s);
         }

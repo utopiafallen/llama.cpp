@@ -272,6 +272,15 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_DPAS;
     }
 
+    // The TILE kernel's SoA reader assumes per-head [D qs][D/32 scales]
+    // segments, which matches the root-row layout only at D = 256.
+    // SoA caches at other head dims are served by the XMX decode kernel
+    // (checked before this dispatch) and the oneDNN/MKL dequant paths;
+    // reaching here with SoA on means no correct kernel applies.
+    if ((ggml_sycl_is_q8_0_soa(K) || ggml_sycl_is_q8_0_soa(V)) && K->ne[0] != 256) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
     // only the tile kernel implements the indexed bias
     if (bias_indexed) {
         return BEST_FATTN_KERNEL_TILE;
