@@ -14,6 +14,8 @@
 
 #include <cctype>
 #include <cstring>
+#include <set>
+#include <string>
 
 static __global__ void k_compute_batched_ptrs(
         const void * src0_as_f16, const void * src1_as_f16, char * dst,
@@ -490,6 +492,23 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
 
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
+// diagnostic: GGML_CUDA_MUL_MAT_DEBUG=1 prints the chosen kernel once per (op, weight, ncols)
+static void ggml_cuda_mul_mat_debug(const char * op, const ggml_tensor * src0, const int64_t ncols, const char * path) {
+    static const bool enabled = getenv("GGML_CUDA_MUL_MAT_DEBUG") != nullptr && std::atoi(getenv("GGML_CUDA_MUL_MAT_DEBUG")) != 0;
+    if (!enabled) {
+        return;
+    }
+    static std::set<std::string> seen;
+    const std::string key = std::string(op) + " " + ggml_get_name(src0) + " ncols=" + std::to_string(ncols);
+    if (!seen.insert(key).second) {
+        return;
+    }
+    fprintf(stderr, "[MUL-MAT-DISPATCH] %s %s type=%s ne=[%lld,%lld,%lld,%lld] ncols=%lld -> %s\n",
+            op, ggml_get_name(src0), ggml_type_name(src0->type),
+            (long long) src0->ne[0], (long long) src0->ne[1], (long long) src0->ne[2], (long long) src0->ne[3],
+            (long long) ncols, path);
+}
+
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -514,11 +533,13 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // MMVQ, MMQ and MMVF (BF16 and FP8 weights) also read a BF16 src1, MMF only an F32 src1
     if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) ||
             (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_BF16)) {
+        ggml_cuda_mul_mat_debug("MUL_MAT", src0, ne11, "cublas (type/padding)");
         return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
     }
 
     // tiny inner dimension (e.g. NemoChonk's 3-stream hyper-connection mixing): BLAS GEMV/GEMM handle K <= 8 badly
     if (ggml_cuda_should_use_mm_small_k(src0, src1, dst)) {
+        ggml_cuda_mul_mat_debug("MUL_MAT", src0, ne11, "mm-small-k");
         ggml_cuda_mul_mat_small_k(ctx, src0, src1, dst);
         return false;
     }
@@ -544,6 +565,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (!use_mmq_few && ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, ne11, /*mul_mat_id =*/ false, ne12*ne13)) {
         // The custom vector kernel can be used over batched cuBLAS GEMM.
         // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
+        ggml_cuda_mul_mat_debug("MUL_MAT", src0, ne11, "mmvf");
         ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
         return false;
     }
@@ -562,6 +584,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
     if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
+        ggml_cuda_mul_mat_debug("MUL_MAT", src0, ne11, "mmf");
         if (dst->type != GGML_TYPE_F32) {
             // MMF writes only F32
             ggml_cuda_mul_mat_via_type(ctx, dst, GGML_TYPE_F32, [&](ggml_tensor * dst_f32) {
@@ -573,25 +596,30 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
     if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+        ggml_cuda_mul_mat_debug("MUL_MAT", src0, ne11, "mmvq");
         const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
         return fold;
     }
     if (use_mmq_few) {
+        ggml_cuda_mul_mat_debug("MUL_MAT", src0, ne11, "mmq-few");
         ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;
     }
     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
+        ggml_cuda_mul_mat_debug("MUL_MAT", src0, ne11, "mmq");
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;
     }
     if (src0->type == GGML_TYPE_F8_E4M3 && ggml_prec_get_acc(dst) != GGML_PREC_F32) {
+        ggml_cuda_mul_mat_debug("MUL_MAT", src0, ne11, "fp8");
         const ggml_tensor * w_scale      = ggml_get_src_scale(dst, 0);
         const ggml_tensor * weight_scale = w_scale && ggml_nelements(w_scale) == 1 ? w_scale : nullptr;
         if (ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst, weight_scale)) {
             return weight_scale != nullptr;
         }
     }
+    ggml_cuda_mul_mat_debug("MUL_MAT", src0, ne11, "cublas (fallback)");
     return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
 }
 
@@ -665,28 +693,33 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             if (ggml_is_quantized(src0->type)) {
                 const int mmvq_mmid_max = ggml_cuda_mmvq_get_mmid_max_batch(src0->type, cc);
                 if (ne2 <= mmvq_mmid_max) {
+                    ggml_cuda_mul_mat_debug("MUL_MAT_ID", src0, ne2, "mmvq");
                     const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
                     ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
                     return fold;
                 }
             } else if (ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, ne2, /*mul_mat_id =*/ true)) {
+                ggml_cuda_mul_mat_debug("MUL_MAT_ID", src0, ne2, "mmvf");
                 ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
                 return false;
             }
         }
 
         if (use_mmq_few) {
+            ggml_cuda_mul_mat_debug("MUL_MAT_ID", src0, ne2, "mmq-few");
             const bool fold = scale_fold && src0->type == GGML_TYPE_F8_E4M3;
             ggml_cuda_mul_mat_q_few(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
             return fold;
         }
 
         if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
+            ggml_cuda_mul_mat_debug("MUL_MAT_ID", src0, ne2, "mmq");
             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, scale_fold ? &fusion : nullptr);
             return scale_fold;
         }
 
         if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
+            ggml_cuda_mul_mat_debug("MUL_MAT_ID", src0, ne2, "mmf");
             if (dst->type != GGML_TYPE_F32) {
                 // MMF writes only F32
                 ggml_cuda_mul_mat_via_type(ctx, dst, GGML_TYPE_F32, [&](ggml_tensor * dst_f32) {
@@ -700,6 +733,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     }
 
     // note: this path should not be reached when recording CUDA graphs, because it requires stream synchronization
+    ggml_cuda_mul_mat_debug("MUL_MAT_ID", src0, ne2, "sync fallback");
     GGML_ASSERT(ggml_cuda_mul_mat_id_needs_sync(dst, cc));
     cudaStream_t stream = ctx.stream();
 
