@@ -2933,7 +2933,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
                 if (profile_gpu) {
                     CUDA_CHECK(cudaEventRecord(gpu_ev_end, cuda_ctx->stream()));
-                    gpu_prof_recs.push_back({ggml_op_name(node->op), ggml_get_name(node), gpu_ev_start, gpu_ev_end});
+                    gpu_prof_recs.push_back({ggml_op_name(node->op),
+                            node->src[0] != nullptr ? ggml_get_name(node->src[0]) : ggml_get_name(node),
+                            gpu_ev_start, gpu_ev_end});
                 }
                 op_times[ggml_op_name(node->op)] += ggml_time_us() - t_op_start;
                 if (!ok) {
@@ -2969,7 +2971,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
                 if (profile_gpu) {
                     std::map<std::string, float> gpu_op_times_ms;
-                    std::map<std::string, float> gpu_name_times_ms; // "op name" -> ms, for the GEMM/attention ops
+                    std::map<std::string, float> gpu_name_times_ms; // "op src0-name" -> ms, for the GEMM/attention ops
+                    std::map<std::string, float> gpu_class_times_ms; // "op projection-class" -> ms (blk.NN. stripped)
                     float gpu_total_ms = 0.0f;
                     for (auto & rec : gpu_prof_recs) {
                         float ms = 0.0f;
@@ -2978,6 +2981,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             gpu_total_ms += ms;
                             if (rec.op == "MUL_MAT" || rec.op == "MUL_MAT_ID" || rec.op == "FLASH_ATTN_EXT") {
                                 gpu_name_times_ms[rec.op + " " + rec.name] += ms;
+                                const char * dot = strchr(rec.name.c_str(), '.');
+                                gpu_class_times_ms[rec.op + " " + (dot ? dot + 1 : rec.name.c_str())] += ms;
                             }
                         }
                         CUDA_CHECK(cudaEventDestroy(rec.start));
@@ -3009,12 +3014,21 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                                 cuda_ctx->device, cgraph->n_nodes);
                         int nshown = 0;
                         for (auto & [key, ms] : sorted_names) {
-                            if (nshown >= 24) {
+                            if (nshown >= 40) {
                                 break;
                             }
                             double pct = gpu_total_ms > 0 ? (ms / gpu_total_ms) * 100.0 : 0.0;
                             ggml_cuda_profile_write("  %s: %.2fms (%.1f%%)\n", key.c_str(), (double) ms, pct);
                             nshown++;
+                        }
+                        std::vector<std::pair<std::string, float>> sorted_classes(gpu_class_times_ms.begin(), gpu_class_times_ms.end());
+                        std::sort(sorted_classes.begin(), sorted_classes.end(),
+                                  [](const auto & a, const auto & b) { return a.second > b.second; });
+                        ggml_cuda_profile_write("[CUDA-PROFILE-GPU-CLASSES] dev=%d nodes=%d | by projection class:\n",
+                                                cuda_ctx->device, cgraph->n_nodes);
+                        for (auto & [key, ms] : sorted_classes) {
+                            double pct = gpu_total_ms > 0 ? (ms / gpu_total_ms) * 100.0 : 0.0;
+                            ggml_cuda_profile_write("  %s: %.2fms (%.1f%%)\n", key.c_str(), (double) ms, pct);
                         }
                     }
                 }
