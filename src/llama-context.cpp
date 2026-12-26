@@ -4041,14 +4041,50 @@ static uint64_t llama_seq_diff_desc_size(
 static size_t llama_seq_diff_n_chunks(
         uint32_t                                            n_tokens,
         uint32_t                                            n_used,
+        uint32_t                                            C,
         uint32_t                                            meta_size,
         const std::vector<std::pair<uint32_t, uint32_t>> &  ranges,
         const std::vector<llama_kv_cache::save_layout::layer> & layers,
         bool                                                v_trans,
         const llama_memory_recurrent::save_layout_recr *    recr,
+        const llama_kv_cache::save_layout *                 idx,
         size_t                                              chunk_size) {
     auto chunks_of = [chunk_size](uint64_t len) -> size_t {
         return (len + chunk_size - 1) / chunk_size;
+    };
+    // the meta region is diff-written as the full C-slot layout, so its
+    // chunk count is ceil(C * meta_size / chunk_size) - counting by
+    // n_used undercounts whenever C * meta_size crosses a chunk boundary
+    // that n_used * meta_size does not
+    auto count_kv = [chunks_of](uint32_t n_used, uint32_t C, uint32_t meta_size,
+            const std::vector<std::pair<uint32_t, uint32_t>> & ranges,
+            const std::vector<llama_kv_cache::save_layout::layer> & layers,
+            bool v_trans) -> size_t {
+        size_t t = 0;
+        if (n_used > 0) {
+            t += chunks_of((uint64_t) C * meta_size);
+        }
+        t += chunks_of(llama_seq_diff_desc_size(layers, v_trans)); // descriptor
+        for (const auto & l : layers) {
+            for (const auto & r : ranges) {
+                t += chunks_of((uint64_t) (r.second - r.first) * l.k_row);
+            }
+        }
+        for (const auto & l : layers) {
+            if (!l.has_v) {
+                continue;
+            }
+            for (const auto & r : ranges) {
+                if (v_trans) {
+                    for (uint32_t j = 0; j < l.n_embd_v_gqa; ++j) {
+                        t += chunks_of((uint64_t) (r.second - r.first) * l.v_el);
+                    }
+                } else {
+                    t += chunks_of((uint64_t) (r.second - r.first) * l.v_row);
+                }
+            }
+        }
+        return t;
     };
     size_t t = 0;
     if (n_tokens > 0) {
@@ -4056,31 +4092,19 @@ static size_t llama_seq_diff_n_chunks(
     }
     t += chunks_of(4); // n_stream
     t += chunks_of(4); // cell_count
-    if (n_used > 0) {
-        t += chunks_of((uint64_t) n_used * meta_size);
-    }
-    t += chunks_of(llama_seq_diff_desc_size(layers, v_trans)); // descriptor
-    for (const auto & l : layers) {
-        for (const auto & r : ranges) {
-            t += chunks_of((uint64_t) (r.second - r.first) * l.k_row);
-        }
-    }
-    for (const auto & l : layers) {
-        if (!l.has_v) {
-            continue;
-        }
-        for (const auto & r : ranges) {
-            if (v_trans) {
-                for (uint32_t j = 0; j < l.n_embd_v_gqa; ++j) {
-                    t += chunks_of((uint64_t) (r.second - r.first) * l.v_el);
-                }
-            } else {
-                t += chunks_of((uint64_t) (r.second - r.first) * l.v_row);
-            }
-        }
-    }
+    t += count_kv(n_used, C, meta_size, ranges, layers, v_trans);
     if (recr) {
         t += chunks_of(recr->size());
+    }
+    if (idx) {
+        uint32_t idx_n_used = 0;
+        for (const auto & r : idx->ranges) {
+            idx_n_used += r.second - r.first;
+        }
+        // the indexer section leads with its own n_stream + cell_count
+        t += chunks_of(4);
+        t += chunks_of(4);
+        t += count_kv(idx_n_used, idx->capacity, idx->meta_size, idx->ranges, idx->layers, idx->v_trans);
     }
     return t;
 }
@@ -4100,9 +4124,30 @@ public:
         std::vector<llama_kv_cache::save_layout::layer> layers;
         bool v_trans;
         const llama_memory_recurrent::save_layout_recr * recr = nullptr; // null: no recurrent section
+        bool has_idx = false; // an indexer section follows the recurrent section
+        llama_kv_cache::save_layout idx_lay; // valid when has_idx
         // the old file's chunk table (v7 header): a matching (file_off, len)
         // with an equal hash skips the old-file read for that chunk
         std::vector<std::array<uint64_t, 3>> old_table;
+    };
+
+    // one KV cache's capacity-layout regions in the file; the attention
+    // cache and (when present) the indexer cache share the section machine
+    // through this view, switching `cur` when the indexer section starts
+    struct kv_view {
+        std::vector<std::pair<uint32_t, uint32_t>> ranges;
+        std::vector<llama_kv_cache::save_layout::layer> layers;
+        uint32_t C = 0;
+        uint32_t meta_size = 0;
+        bool     v_trans = false;
+        bool     has_ext = false;
+        uint32_t n_seq_max = 0;
+        uint32_t n_valid = 0;
+        uint64_t base = 0; // file offset of the data section (meta at base + 4*C)
+        uint64_t meta_base = 0;
+        uint64_t desc_base = 0;
+        uint64_t k_base = 0;
+        uint64_t v_base = 0;
     };
 
     llama_io_write_diff(
@@ -4122,28 +4167,55 @@ public:
         cur_hnd = &slot_hnd[0];
         hash.init(seq_diff_hash_state::algo_t::XXH3);
         const size_t n_chunks = llama_seq_diff_n_chunks(
-                lay.n_tokens, lay.n_used, lay.meta_size, lay.ranges, lay.layers,
-                lay.v_trans, lay.recr, chunk_size);
+                lay.n_tokens, lay.n_used, lay.C, lay.meta_size, lay.ranges, lay.layers,
+                lay.v_trans, lay.recr, lay.has_idx ? &lay.idx_lay : nullptr, chunk_size);
         // the chunk table (v7 header) sits right after the fixed 48-byte
         // header; the data region starts after it
         data_base = 48 + 20 * (uint64_t) n_chunks;
         table.reserve(n_chunks);
-        meta_base = data_base + 4 * (uint64_t) lay.C;
-        desc_base = meta_base + (uint64_t) lay.C * lay.meta_size;
-        k_base    = desc_base + llama_seq_diff_desc_size(lay.layers, lay.v_trans);
-        v_base    = k_base;
-        for (const auto & l : lay.layers) {
-            v_base += (uint64_t) lay.C * l.k_row;
+        auto build_view = [](const llama_kv_cache::save_layout & sl, uint64_t base) {
+            kv_view v;
+            v.ranges = sl.ranges;
+            v.layers = sl.layers;
+            v.C = sl.capacity;
+            v.meta_size = sl.meta_size;
+            v.v_trans = sl.v_trans;
+            v.has_ext = sl.has_ext;
+            v.n_seq_max = sl.n_seq_max;
+            for (const auto & r : sl.ranges) {
+                v.n_valid += r.second - r.first;
+            }
+            v.base = base;
+            v.meta_base = base + 4 * (uint64_t) sl.capacity;
+            v.desc_base = v.meta_base + (uint64_t) sl.capacity * sl.meta_size;
+            v.k_base = v.desc_base + llama_seq_diff_desc_size(sl.layers, sl.v_trans);
+            v.v_base = v.k_base;
+            for (const auto & l : sl.layers) {
+                v.v_base += (uint64_t) sl.capacity * l.k_row;
+            }
+            return v;
+        };
+        {
+            llama_kv_cache::save_layout attn_sl;
+            attn_sl.capacity = lay.C;
+            attn_sl.meta_size = lay.meta_size;
+            attn_sl.v_trans = lay.v_trans;
+            attn_sl.has_ext = lay.has_ext;
+            attn_sl.n_seq_max = lay.n_seq_max;
+            attn_sl.ranges = lay.ranges;
+            attn_sl.layers = lay.layers;
+            attn_view = build_view(attn_sl, data_base);
         }
-        recr_base = v_base;
-        for (const auto & l : lay.layers) {
+        recr_base = attn_view.v_base;
+        for (const auto & l : attn_view.layers) {
             if (l.has_v) {
-                recr_base += (uint64_t) lay.C * l.v_row;
+                recr_base += (uint64_t) attn_view.C * l.v_row;
             }
         }
-
-        for (const auto & r : lay.ranges) {
-            n_valid += r.second - r.first;
+        if (lay.has_idx) {
+            idx_base = recr_base + (lay.recr ? lay.recr->size() : 0);
+            // the indexer section leads with its own n_stream + cell_count
+            idx_view = build_view(lay.idx_lay, idx_base + 8);
         }
 
         if (lay.n_tokens == 0) {
@@ -4171,30 +4243,37 @@ public:
                 regions.emplace_back(data_base, 4 * (uint64_t) lay.n_tokens);
             }
             regions.emplace_back(data_base + 4 * (uint64_t) lay.n_tokens, 8); // n_stream + cell_count
-            regions.emplace_back(meta_base, (uint64_t) lay.C * lay.meta_size);
-            regions.emplace_back(desc_base, llama_seq_diff_desc_size(lay.layers, lay.v_trans));
-            for (uint32_t li = 0; li < (uint32_t) lay.layers.size(); ++li) {
-                const auto & l = lay.layers[li];
-                for (const auto & r : lay.ranges) {
-                    regions.emplace_back(k_layer_off(li) + (uint64_t) r.first * l.k_row,
-                                         (uint64_t) (r.second - r.first) * l.k_row);
-                    if (!l.has_v) {
-                        continue;
-                    }
-                    if (lay.v_trans) {
-                        for (uint32_t j = 0; j < l.n_embd_v_gqa; ++j) {
-                            regions.emplace_back(
-                                v_layer_off(li) + ((uint64_t) r.first + (uint64_t) j * lay.C) * l.v_el,
-                                (uint64_t) (r.second - r.first) * l.v_el);
+            auto add_kv_regions = [this, &regions](const kv_view & v) {
+                regions.emplace_back(v.meta_base, (uint64_t) v.C * v.meta_size);
+                regions.emplace_back(v.desc_base, llama_seq_diff_desc_size(v.layers, v.v_trans));
+                for (uint32_t li = 0; li < (uint32_t) v.layers.size(); ++li) {
+                    const auto & l = v.layers[li];
+                    for (const auto & r : v.ranges) {
+                        regions.emplace_back(k_layer_off(v, li) + (uint64_t) r.first * l.k_row,
+                                             (uint64_t) (r.second - r.first) * l.k_row);
+                        if (!l.has_v) {
+                            continue;
                         }
-                    } else {
-                        regions.emplace_back(v_layer_off(li) + (uint64_t) r.first * l.v_row,
-                                             (uint64_t) (r.second - r.first) * l.v_row);
+                        if (v.v_trans) {
+                            for (uint32_t j = 0; j < l.n_embd_v_gqa; ++j) {
+                                regions.emplace_back(
+                                    v_layer_off(v, li) + ((uint64_t) r.first + (uint64_t) j * v.C) * l.v_el,
+                                    (uint64_t) (r.second - r.first) * l.v_el);
+                            }
+                        } else {
+                            regions.emplace_back(v_layer_off(v, li) + (uint64_t) r.first * l.v_row,
+                                                 (uint64_t) (r.second - r.first) * l.v_row);
+                        }
                     }
                 }
-            }
+            };
+            add_kv_regions(attn_view);
             if (lay.recr) {
                 regions.emplace_back(recr_base, lay.recr->size());
+            }
+            if (lay.has_idx) {
+                regions.emplace_back(idx_base, 8); // indexer n_stream + cell_count
+                add_kv_regions(idx_view);
             }
             std::set<size_t> classes;
             auto add_classes = [this, &classes](const std::pair<uint64_t, uint64_t> & rg) {
@@ -4388,7 +4467,7 @@ public:
     double t_write_ms() const { return aio.t_write_ms(); }
 
 private:
-    enum class sec { TOKENS, NSTREAM, CCOUNT, META, DESC, KD, VD, RCR, END };
+    enum class sec { TOKENS, NSTREAM, CCOUNT, META, DESC, KD, VD, RCR, IDX_NSTREAM, IDX_CCOUNT, END };
 
     struct llama_file & dst;
     const layout & lay;
@@ -4398,11 +4477,11 @@ private:
     // thread and written in stream order, overlapping the tensor_get + hash
     llama_io_write_prefetch aio;
 
-    uint64_t meta_base;
-    uint64_t desc_base;
-    uint64_t k_base;
-    uint64_t v_base;
-    uint64_t recr_base;
+    kv_view attn_view;
+    kv_view idx_view;
+    const kv_view * cur = &attn_view; // the KV cache whose sections are being written
+    uint64_t recr_base = 0;
+    uint64_t idx_base = 0;
 
     seq_diff_hash_state hash;
     size_t   n_bytes_valid = 0;
@@ -4462,7 +4541,6 @@ private:
     // meta section: the compact stream is buffered record-by-record into the
     // fixed slot region (valid cells + zero slots), which is diff-written
     // when the section completes
-    uint64_t n_valid = 0;
     std::vector<uint8_t>  meta_region; // [0, n) slots, zero-filled
     std::vector<uint32_t> valid_cells; // k-th valid cell index, cell order
     std::vector<uint8_t>  rec_stage;
@@ -4493,12 +4571,12 @@ private:
     // is complete (the region was diff-written and s points at the next one)
     bool meta_feed(const uint8_t * & p, size_t & size) {
         for (;;) {
-            if (meta_rec_idx == n_valid) {
-                diff_write_region(meta_region.data(), meta_region.size(), meta_base);
+            if (meta_rec_idx == cur->n_valid) {
+                diff_write_region(meta_region.data(), meta_region.size(), cur->meta_base);
                 meta_region.clear();
                 s = sec::DESC;
-                reg_off   = desc_base;
-                reg_total = llama_seq_diff_desc_size(lay.layers, lay.v_trans);
+                reg_off   = cur->desc_base;
+                reg_total = llama_seq_diff_desc_size(cur->layers, cur->v_trans);
                 reg_recv  = 0;
                 return true;
             }
@@ -4517,20 +4595,20 @@ private:
             if (rec_stage.size() == 8 && rec_len == 0) {
                 uint32_t n_seq_id = 0;
                 memcpy(&n_seq_id, rec_stage.data() + 4, 4);
-                if (n_seq_id == 0 || n_seq_id > lay.n_seq_max) {
+                if (n_seq_id == 0 || n_seq_id > cur->n_seq_max) {
                     throw std::runtime_error("seq save diff: bad meta record");
                 }
-                rec_len = 8 + (lay.has_ext ? sizeof(llama_kv_cell_ext) : 0) + (uint64_t) n_seq_id * 4;
-                if (rec_len > lay.meta_size) {
+                rec_len = 8 + (cur->has_ext ? sizeof(llama_kv_cell_ext) : 0) + (uint64_t) n_seq_id * 4;
+                if (rec_len > cur->meta_size) {
                     throw std::runtime_error("seq save diff: meta record overflow");
                 }
             }
             if (rec_len > 0 && rec_stage.size() == rec_len) {
                 GGML_ASSERT(meta_rec_idx < valid_cells.size());
                 const uint32_t cell = valid_cells[meta_rec_idx];
-                GGML_ASSERT(cell < lay.C);
-                GGML_ASSERT((size_t) cell * lay.meta_size + rec_len <= meta_region.size());
-                memcpy(meta_region.data() + (size_t) cell * lay.meta_size, rec_stage.data(), rec_len);
+                GGML_ASSERT(cell < cur->C);
+                GGML_ASSERT((size_t) cell * cur->meta_size + rec_len <= meta_region.size());
+                memcpy(meta_region.data() + (size_t) cell * cur->meta_size, rec_stage.data(), rec_len);
                 rec_stage.clear();
                 rec_len = 0;
                 ++meta_rec_idx;
@@ -4648,38 +4726,71 @@ private:
     }
 
     void set_kd_region() {
-        const auto & r = lay.ranges[range_idx];
-        reg_off = k_layer_off(k_layer) + (uint64_t) r.first * k_row;
+        const auto & r = cur->ranges[range_idx];
+        reg_off = k_layer_off(*cur, k_layer) + (uint64_t) r.first * k_row;
         reg_total = (uint64_t) (r.second - r.first) * k_row;
         reg_recv = 0;
     }
     void set_vd_region() {
-        const auto & r = lay.ranges[range_idx];
-        if (lay.v_trans) {
-            reg_off = v_layer_off(v_layer) + ((uint64_t) r.first + (uint64_t) v_j * lay.C) * v_el;
+        const auto & r = cur->ranges[range_idx];
+        if (cur->v_trans) {
+            reg_off = v_layer_off(*cur, v_layer) + ((uint64_t) r.first + (uint64_t) v_j * cur->C) * v_el;
             reg_total = (uint64_t) (r.second - r.first) * v_el;
         } else {
-            reg_off = v_layer_off(v_layer) + (uint64_t) r.first * v_row;
+            reg_off = v_layer_off(*cur, v_layer) + (uint64_t) r.first * v_row;
             reg_total = (uint64_t) (r.second - r.first) * v_row;
         }
         reg_recv = 0;
     }
     void finish_v_layer() {
         v_layer = next_v_idx(v_layer + 1);
-        if (v_layer < (uint32_t) lay.layers.size()) {
+        if (v_layer < (uint32_t) cur->layers.size()) {
             v_j = 0;
             range_idx = 0;
             s = sec::VD;
             set_vd_region();
+        } else if (cur == &idx_view) {
+            s = sec::END;
+            reg_total = 0;
         } else if (lay.recr) {
             s = sec::RCR;
             reg_off   = recr_base;
             reg_total = lay.recr->size();
             reg_recv  = 0;
+        } else if (lay.has_idx) {
+            begin_idx();
         } else {
             s = sec::END;
             reg_total = 0;
         }
+    }
+
+    // switch to the indexer cache's sections (its n_stream + cell_count
+    // lead the section, at idx_base)
+    void begin_idx() {
+        cur = &idx_view;
+        s = sec::IDX_NSTREAM;
+        reg_off   = idx_base;
+        reg_total = 4;
+        reg_recv  = 0;
+    }
+
+    // set up the fixed-slot meta region for the current cache
+    void begin_meta() {
+        meta_region.assign((size_t) cur->C * cur->meta_size, 0);
+        valid_cells.clear();
+        valid_cells.reserve((size_t) cur->n_valid);
+        for (const auto & r : cur->ranges) {
+            for (uint32_t i = r.first; i < r.second; ++i) {
+                valid_cells.push_back(i);
+            }
+        }
+        rec_stage.clear();
+        rec_len = 0;
+        meta_rec_idx = 0;
+        s = sec::META;
+        reg_total = 0;
+        reg_recv = 0;
     }
 
     // the current region was fully consumed; set up the next one
@@ -4700,10 +4811,10 @@ private:
         case sec::CCOUNT: {
             uint32_t cell_count = 0;
             memcpy(&cell_count, buf, 4);
-            if (cell_count != (uint32_t) n_valid) {
+            if (cell_count != (uint32_t) cur->n_valid) {
                 throw std::runtime_error("seq save diff: cell_count mismatch");
             }
-            if (n_valid == 0) {
+            if (cur->n_valid == 0) {
                 if (lay.recr) {
                     s = sec::RCR;
                     reg_off   = recr_base;
@@ -4711,27 +4822,15 @@ private:
                     reg_recv  = 0;
                     break;
                 }
+                if (lay.has_idx) {
+                    begin_idx();
+                    break;
+                }
                 s = sec::END;
                 reg_total = 0;
                 break;
             }
-            // C slots, not n_used: records are placed at the global cell
-            // index, which is < n_used only when the valid cells are
-            // compact from 0 (another slot holding cells shifts them)
-            meta_region.assign((size_t) lay.C * lay.meta_size, 0);
-            valid_cells.clear();
-            valid_cells.reserve((size_t) n_valid);
-            for (const auto & r : lay.ranges) {
-                for (uint32_t i = r.first; i < r.second; ++i) {
-                    valid_cells.push_back(i);
-                }
-            }
-            rec_stage.clear();
-            rec_len = 0;
-            meta_rec_idx = 0;
-            s = sec::META;
-            reg_total = 0;
-            reg_recv = 0;
+            begin_meta();
             break;
         }
         case sec::DESC: {
@@ -4742,10 +4841,10 @@ private:
             memcpy(&nl, buf + 4, 4);
             memcpy(&nrk, buf + 8, 4);
             memcpy(&nrv, buf + 12, 4);
-            if (nl != (uint32_t) lay.layers.size()) {
+            if (nl != (uint32_t) cur->layers.size()) {
                 throw std::runtime_error("seq save diff: n_layer mismatch");
             }
-            if ((vt != 0) != lay.v_trans) {
+            if ((vt != 0) != cur->v_trans) {
                 throw std::runtime_error("seq save diff: v_trans mismatch");
             }
             uint32_t kt = 0, vtype = 0;
@@ -4753,8 +4852,8 @@ private:
             memcpy(&kt, buf + 16, 4);
             memcpy(&kr, buf + 20, 8);
             bool has_v = false;
-            for (uint32_t li = 0; li < (uint32_t) lay.layers.size(); ++li) {
-                const auto & l = lay.layers[li];
+            for (uint32_t li = 0; li < (uint32_t) cur->layers.size(); ++li) {
+                const auto & l = cur->layers[li];
                 if ((uint32_t) l.k_type != kt || l.k_row != kr) {
                     LLAMA_LOG_ERROR("desc v8: K mismatch at layer %u: file kt=%u kr=%llu, runtime k_type=%d k_row=%llu\n",
                         li, kt, (unsigned long long) kr, (int) l.k_type, (unsigned long long) l.k_row);
@@ -4765,10 +4864,10 @@ private:
             k_row = kr;
             if (has_v) {
                 memcpy(&vtype, buf + 28, 4);
-                if (!lay.v_trans) {
+                if (!cur->v_trans) {
                     memcpy(&vr, buf + 32, 8);
                     v_row = vr;
-                    for (const auto & l : lay.layers) {
+                    for (const auto & l : cur->layers) {
                         if (l.has_v && ((uint32_t) l.v_type != vtype || l.v_row != vr)) {
                             throw std::runtime_error("seq save diff: v type/row mismatch");
                         }
@@ -4777,8 +4876,8 @@ private:
                     uint32_t vel = 0;
                     memcpy(&vel, buf + 32, 4);
                     v_el = vel;
-                    for (uint32_t li = 0; li < (uint32_t) lay.layers.size(); ++li) {
-                        const auto & l = lay.layers[li];
+                    for (uint32_t li = 0; li < (uint32_t) cur->layers.size(); ++li) {
+                        const auto & l = cur->layers[li];
                         if (!l.has_v) {
                             continue;
                         }
@@ -4800,28 +4899,33 @@ private:
         }
         case sec::KD: {
             ++range_idx;
-            if (range_idx < (uint32_t) lay.ranges.size()) {
+            if (range_idx < (uint32_t) cur->ranges.size()) {
                 set_kd_region();
                 break;
             }
             ++k_layer;
-            if (k_layer < (uint32_t) lay.layers.size()) {
+            if (k_layer < (uint32_t) cur->layers.size()) {
                 range_idx = 0;
                 s = sec::KD;
                 set_kd_region();
                 break;
             }
             v_layer = next_v_idx(0);
-            if (v_layer < (uint32_t) lay.layers.size()) {
+            if (v_layer < (uint32_t) cur->layers.size()) {
                 v_j = 0;
                 range_idx = 0;
                 s = sec::VD;
                 set_vd_region();
+            } else if (cur == &idx_view) {
+                s = sec::END;
+                reg_total = 0;
             } else if (lay.recr) {
                 s = sec::RCR;
                 reg_off   = recr_base;
                 reg_total = lay.recr->size();
                 reg_recv  = 0;
+            } else if (lay.has_idx) {
+                begin_idx();
             } else {
                 s = sec::END;
                 reg_total = 0;
@@ -4829,22 +4933,22 @@ private:
             break;
         }
         case sec::VD: {
-            if (lay.v_trans) {
+            if (cur->v_trans) {
                 ++range_idx;
-                if (range_idx < (uint32_t) lay.ranges.size()) {
+                if (range_idx < (uint32_t) cur->ranges.size()) {
                     set_vd_region();
                     break;
                 }
                 range_idx = 0;
                 ++v_j;
-                if (v_j < lay.layers[v_layer].n_embd_v_gqa) {
+                if (v_j < cur->layers[v_layer].n_embd_v_gqa) {
                     set_vd_region();
                     break;
                 }
                 finish_v_layer();
             } else {
                 ++range_idx;
-                if (range_idx < (uint32_t) lay.ranges.size()) {
+                if (range_idx < (uint32_t) cur->ranges.size()) {
                     set_vd_region();
                     break;
                 }
@@ -4854,39 +4958,63 @@ private:
         }
         case sec::RCR:
             // the recurrent section is a verbatim v4 stream pass-through;
-            // when fully consumed the save is done
-            s = sec::END;
-            reg_total = 0;
+            // the indexer section follows when the model has one
+            if (lay.has_idx) {
+                begin_idx();
+            } else {
+                s = sec::END;
+                reg_total = 0;
+            }
             break;
+        case sec::IDX_NSTREAM:
+            s = sec::IDX_CCOUNT;
+            reg_off = idx_base + 4;
+            reg_total = 4;
+            reg_recv = 0;
+            break;
+        case sec::IDX_CCOUNT: {
+            uint32_t cell_count = 0;
+            memcpy(&cell_count, buf, 4);
+            if (cell_count != (uint32_t) cur->n_valid) {
+                throw std::runtime_error("seq save diff: indexer cell_count mismatch");
+            }
+            if (cur->n_valid == 0) {
+                s = sec::END;
+                reg_total = 0;
+                break;
+            }
+            begin_meta();
+            break;
+        }
 
         default:
             break;
         }
     }
 
-    uint64_t k_layer_off(uint32_t idx) const {
-        uint64_t off = k_base;
+    uint64_t k_layer_off(const kv_view & v, uint32_t idx) const {
+        uint64_t off = v.k_base;
         for (uint32_t l = 0; l < idx; ++l) {
-            off += (uint64_t) lay.C * lay.layers[l].k_row;
+            off += (uint64_t) v.C * v.layers[l].k_row;
         }
         return off;
     }
-    uint64_t v_layer_off(uint32_t idx) const {
-        uint64_t off = v_base;
+    uint64_t v_layer_off(const kv_view & v, uint32_t idx) const {
+        uint64_t off = v.v_base;
         for (uint32_t l = 0; l < idx; ++l) {
-            if (lay.layers[l].has_v) {
-                off += (uint64_t) lay.C * lay.layers[l].v_row;
+            if (v.layers[l].has_v) {
+                off += (uint64_t) v.C * v.layers[l].v_row;
             }
         }
         return off;
     }
     uint32_t next_v_idx(uint32_t from) const {
-        for (uint32_t l = from; l < (uint32_t) lay.layers.size(); ++l) {
-            if (lay.layers[l].has_v) {
+        for (uint32_t l = from; l < (uint32_t) cur->layers.size(); ++l) {
+            if (cur->layers[l].has_v) {
                 return l;
             }
         }
-        return (uint32_t) lay.layers.size();
+        return (uint32_t) cur->layers.size();
     }
 
     // stream cursors
@@ -5575,14 +5703,40 @@ size_t llama_context::state_seq_load_file_diff(
     auto * recrm = memory->diff_recurrent();
     const llama_memory_recurrent::save_layout_recr * recr_lay_rt = nullptr;
     llama_memory_recurrent::save_layout_recr recr_lay_rt_st;
+    uint64_t recr_base = 0;
     if (recrm) {
         if (recrm->recr_save_layout(C, recr_lay_rt_st)) {
             recr_lay_rt = &recr_lay_rt_st;
             expect += recr_lay_rt_st.size();
+            recr_base = expect - recr_lay_rt_st.size();
         } else if (!recrm->is_empty()) {
             LLAMA_LOG_ERROR("%s: the runtime recurrent state cannot be stored in the differential format - no matching file can exist\n", __func__);
             return 0;
         }
+    }
+
+    // the indexer section (hybrid-idx memory): present whenever the runtime
+    // memory has an indexer whose layout is storable in the diff format;
+    // the file carries no header field for it, so the runtime capacity is
+    // the identity (a capacity change moves expect -> layout mismatch)
+    auto * idxc = memory->diff_indexer();
+    llama_kv_cache::save_layout idx_lay_rt;
+    uint64_t idx_section_size = 0;
+    if (idxc) {
+        if (!idxc->kv_save_layout(seq_id, idx_lay_rt)) {
+            LLAMA_LOG_ERROR("%s: the runtime indexer state cannot be stored in the differential format - no matching file can exist\n", __func__);
+            return 0;
+        }
+        const uint32_t Ci = idx_lay_rt.capacity;
+        idx_section_size = 8 + 4 * (uint64_t) Ci + (uint64_t) Ci * idx_lay_rt.meta_size
+                         + llama_seq_diff_desc_size(idx_lay_rt.layers, idx_lay_rt.v_trans);
+        for (const auto & l : idx_lay_rt.layers) {
+            idx_section_size += (uint64_t) Ci * l.k_row;
+            if (l.has_v) {
+                idx_section_size += (uint64_t) Ci * l.v_row;
+            }
+        }
+        expect += idx_section_size;
     }
 
     if (expect != file_size) {
@@ -5619,7 +5773,6 @@ size_t llama_context::state_seq_load_file_diff(
 
     // the recurrent section follows the attention section in the file
     if (recr_lay_rt) {
-        const uint64_t recr_base = expect - recr_lay_rt->size();
         bool recr_ok = true;
         try {
             recrm->state_load_v5(file, seq_id, &hstate, recr_base);
@@ -5635,6 +5788,35 @@ size_t llama_context::state_seq_load_file_diff(
         }
     }
     const int64_t t_load_rcr = ggml_time_us();
+
+    // the indexer section follows the recurrent section in the file; its
+    // meta slots sit at idx_base + 8 + 4*C (the leading n_stream +
+    // cell_count pair), the same offset state_load_v5 expects from its
+    // data_base, hence the +8
+    if (idxc) {
+        const uint64_t idx_base = expect - idx_section_size;
+        uint32_t n_stream_idx = 0;
+        uint32_t cell_count_idx = 0;
+        file.seek((size_t) idx_base, SEEK_SET);
+        file.read_raw(&n_stream_idx, 4);
+        file.read_raw(&cell_count_idx, 4);
+        if (n_stream_idx != 1) {
+            LLAMA_LOG_ERROR("%s: unsupported indexer n_stream in differential seq state file: %u\n", __func__, n_stream_idx);
+            memory->seq_rm(seq_id, -1, -1);
+            return 0;
+        }
+        const uint32_t hdr_idx[2] = { n_stream_idx, cell_count_idx };
+        hstate.update(hdr_idx, sizeof(hdr_idx));
+        // the expect check pinned the saved capacity to the runtime one,
+        // so the meta scan is always full
+        const uint32_t valid_idx = cell_count_idx == 0 ? 0 :
+            idxc->state_load_v5(file, seq_id, idx_lay_rt.capacity, idx_base + 8, idx_lay_rt.capacity, cell_count_idx, &hstate);
+        if (cell_count_idx > 0 && valid_idx == 0) {
+            LLAMA_LOG_ERROR("%s: no valid cells in differential seq state file indexer section\n", __func__);
+            memory->seq_rm(seq_id, -1, -1);
+            return 0;
+        }
+    }
 
     // the hash covers the whole canonical stream; it can only be checked
     // when every saved cell was restored, i.e. the full meta region
@@ -5784,13 +5966,26 @@ bool llama_context::state_seq_save_file_diff(
         }
     }
 
+    // the indexer section of a hybrid-idx memory: a second capacity-layout
+    // KV section after the recurrent one; an unlay-outable indexer means
+    // the diff format cannot carry it - fall back to the legacy save
+    llama_kv_cache::save_layout idx_lay;
+    const llama_kv_cache::save_layout * idx_lay_ptr = nullptr;
+    if (auto * idxc = memory->diff_indexer()) {
+        if (!idxc->kv_save_layout(seq_id, idx_lay)) {
+            LLAMA_LOG_WARN("%s: indexer state not storable in the differential format - falling back to the legacy format\n", __func__);
+            return false;
+        }
+        idx_lay_ptr = &idx_lay;
+    }
+
     // expected KV section size; doubling as the layout identity for diff
     // eligibility (any model change moves the layout -> full rewrite). The
     // v8 chunk table (20 B per chunk, sized by the layout) sits in the
     // header, so it is part of the section size
     const size_t n_chunks = llama_seq_diff_n_chunks(
-            n, n_valid, lay.meta_size, lay.ranges, lay.layers, lay.v_trans, recr_lay,
-            LLAMA_SEQ_SAVE_DIFF_CHUNK_SIZE);
+            n, n_valid, C, lay.meta_size, lay.ranges, lay.layers, lay.v_trans, recr_lay,
+            idx_lay_ptr, LLAMA_SEQ_SAVE_DIFF_CHUNK_SIZE);
     const uint64_t data_base = 48 + 20 * (uint64_t) n_chunks;
     uint64_t file_size = data_base + 4*C + (uint64_t) C * lay.meta_size + llama_seq_diff_desc_size(lay.layers, lay.v_trans);
     for (const auto & l : lay.layers) {
@@ -5801,6 +5996,17 @@ bool llama_context::state_seq_save_file_diff(
     }
     if (recr_lay) {
         file_size += recr_lay->size();
+    }
+    if (idx_lay_ptr) {
+        const uint32_t Ci = idx_lay_ptr->capacity;
+        file_size += 8 + 4 * (uint64_t) Ci + (uint64_t) Ci * idx_lay_ptr->meta_size
+                   + llama_seq_diff_desc_size(idx_lay_ptr->layers, idx_lay_ptr->v_trans);
+        for (const auto & l : idx_lay_ptr->layers) {
+            file_size += (uint64_t) Ci * l.k_row;
+            if (l.has_v) {
+                file_size += (uint64_t) Ci * l.v_row;
+            }
+        }
     }
 
     // the file version: the XXH3 + per-chunk table format (v7) with the
@@ -5898,6 +6104,8 @@ bool llama_context::state_seq_save_file_diff(
     iolay.layers = lay.layers;
     iolay.v_trans = lay.v_trans;
     iolay.recr = recr_lay;
+    iolay.has_idx = idx_lay_ptr != nullptr;
+    iolay.idx_lay = idx_lay;
     iolay.old_table = std::move(old_table);
 
     llama_io_write_diff io(*file, iolay, LLAMA_SEQ_SAVE_DIFF_CHUNK_SIZE);
