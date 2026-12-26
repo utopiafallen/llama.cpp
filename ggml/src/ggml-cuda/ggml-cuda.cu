@@ -2981,8 +2981,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             gpu_total_ms += ms;
                             if (rec.op == "MUL_MAT" || rec.op == "MUL_MAT_ID" || rec.op == "FLASH_ATTN_EXT") {
                                 gpu_name_times_ms[rec.op + " " + rec.name] += ms;
-                                const char * dot = strchr(rec.name.c_str(), '.');
-                                gpu_class_times_ms[rec.op + " " + (dot ? dot + 1 : rec.name.c_str())] += ms;
+                                const char * cls = rec.name.c_str();
+                                if (strncmp(cls, "blk.", 4) == 0) {
+                                    const char * d2 = strchr(cls + 4, '.');
+                                    if (d2 != nullptr) {
+                                        cls = d2 + 1;
+                                    }
+                                }
+                                gpu_class_times_ms[rec.op + " " + cls] += ms;
                             }
                         }
                         CUDA_CHECK(cudaEventDestroy(rec.start));
