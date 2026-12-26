@@ -250,6 +250,13 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     ggml_tensor * cgb = ggml_reshape_4d(ctx0, spgb, g0,  H_v, 2*n_pend, spgb->ne[1]);
 
     const auto gather = [&](ggml_tensor * rows, ggml_tensor * c) {
+        if (n_seqs == 1) {
+            // a single sequence is always in place (find_slot keeps dst == src for n_seqs == 1),
+            // and the kernel replays all pending tokens before any store writes its rows,
+            // so the row can be read directly instead of through a copy
+            ggml_tensor * row = ggml_view_2d(ctx0, rows, rows->ne[0], 1, rows->nb[1], kv_head*rows->nb[1]);
+            return ggml_reshape_4d(ctx0, row, c->ne[0], c->ne[1], c->ne[2], 1);
+        }
         // the gdn op can store the new inputs into these rows while it replays them, so it reads a copy
         return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], n_seqs, nullptr, true), c->ne[0], c->ne[1], c->ne[2], n_seqs);
     };
