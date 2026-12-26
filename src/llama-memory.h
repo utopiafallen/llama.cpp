@@ -175,6 +175,11 @@ struct llama_memory_i {
     // or does not support the differential format); the v5 slot file then
     // carries the recurrent section defined by llama_memory_recurrent::save_layout_recr
     virtual struct llama_memory_recurrent * diff_recurrent() { return nullptr; }
+
+    // the indexer cache of a hybrid-idx memory (nullptr when the memory has
+    // none); the v8 slot file then carries an indexer section after the
+    // attention and recurrent sections, in the same capacity layout
+    virtual struct llama_kv_cache * diff_indexer() { return nullptr; }
 };
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;

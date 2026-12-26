@@ -258,11 +258,8 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
     return mb;
 }
 
-struct llama_kv_cache * llama_memory_hybrid_idx::diff_kv_cache() {
-    if (mem_idx) {
-        return nullptr;
-    }
-    return llama_memory_hybrid::diff_kv_cache();
+struct llama_kv_cache * llama_memory_hybrid_idx::diff_indexer() {
+    return mem_idx.get();
 }
 
 void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
