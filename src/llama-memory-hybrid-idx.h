@@ -76,6 +76,12 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
 
+    // the differential slot-save layout models only the attention cache
+    // plus the recurrent section; state_write appends the indexer section
+    // after them, which the diff writer rejects as trailing bytes, so
+    // indexer models fall back to the legacy v4 save
+    struct llama_kv_cache * diff_kv_cache() override;
+
     //
     // llama_memory_hybrid_idx specific API
     //
