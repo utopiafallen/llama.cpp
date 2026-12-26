@@ -2933,9 +2933,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
                 if (profile_gpu) {
                     CUDA_CHECK(cudaEventRecord(gpu_ev_end, cuda_ctx->stream()));
-                    gpu_prof_recs.push_back({ggml_op_name(node->op),
-                            node->src[0] != nullptr ? ggml_get_name(node->src[0]) : ggml_get_name(node),
-                            gpu_ev_start, gpu_ev_end});
+                    std::string prof_name = ggml_get_name(node);
+                    if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->src[0] != nullptr) {
+                        prof_name = std::string(ggml_get_name(node->src[0])) + " [" + std::to_string(node->src[0]->ne[1]) + "x" + std::to_string(node->src[0]->ne[0]) + "]";
+                    }
+                    gpu_prof_recs.push_back({ggml_op_name(node->op), prof_name, gpu_ev_start, gpu_ev_end});
                 }
                 op_times[ggml_op_name(node->op)] += ggml_time_us() - t_op_start;
                 if (!ok) {
