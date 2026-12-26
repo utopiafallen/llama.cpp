@@ -2,10 +2,20 @@
 #include "convert.cuh"
 
 // one thread per column n of dst: dst[n, m] = sum_k x[m, k] * y[n, k]
+// the weight is tiny and shared by all threads: stage it in shared memory once per block
 template <typename T>
 static __global__ void mul_mat_small_k(
         const T * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
         const int K, const int M, const int64_t N, const int64_t s01, const int64_t s11, const int64_t sd1) {
+    __shared__ float xs[MM_SMALL_K_MAX_M*MM_SMALL_K_MAX_K];
+
+    for (int idx = threadIdx.x; idx < M*MM_SMALL_K_MAX_K; idx += blockDim.x) {
+        const int m = idx / MM_SMALL_K_MAX_K;
+        const int k = idx % MM_SMALL_K_MAX_K;
+        xs[idx] = (m < M && k < K) ? ggml_cuda_cast<float>(x[m*s01 + k]) : 0.0f;
+    }
+    __syncthreads();
+
     const int64_t n = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
     if (n >= N) {
         return;
@@ -21,9 +31,7 @@ static __global__ void mul_mat_small_k(
         float acc = 0.0f;
 #pragma unroll
         for (int k = 0; k < MM_SMALL_K_MAX_K; ++k) {
-            if (k < K) {
-                acc += ggml_cuda_cast<float>(x[m*s01 + k]) * yv[k];
-            }
+            acc += xs[m*MM_SMALL_K_MAX_K + k] * yv[k];
         }
         dst[n*sd1 + m] = acc;
     }
