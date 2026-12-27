@@ -1819,54 +1819,122 @@ static void ggml_cuda_gather_ssm_conv_state(ggml_cgraph * cgraph, int silu_idx, 
 // RMS_NORM -> SCALE (q), RMS_NORM -> SCALE (k), ADD(alpha, dt) -> SOFTPLUS -> MUL(a) -> RESHAPE (gate), SIGMOID (beta),
 // GATED_DELTA_NET -> the stores of ggml_cuda_try_gdn_cache_fusion
 static int ggml_cuda_try_fuse_gdn_prologue(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-    static constexpr ggml_op ops[] = {
-        GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL,
-        GGML_OP_RESHAPE, GGML_OP_UNARY, GGML_OP_GATED_DELTA_NET,
-    };
-    constexpr int n = sizeof(ops)/sizeof(ops[0]);
-
-    if (i + n > cgraph->n_nodes) {
+    // the chain was gathered in front of the gdn op, so walk its sources back to the prologue ops
+    if (cgraph->nodes[i]->op != GGML_OP_RMS_NORM) {
         return 0;
     }
-    for (int k = 0; k < n; ++k) {
-        if (cgraph->nodes[i + k]->op != ops[k]) {
-            return 0;
+    int gdn_idx = -1;
+    for (int j = i; j < cgraph->n_nodes && j < i + 40; ++j) {
+        if (cgraph->nodes[j]->op == GGML_OP_GATED_DELTA_NET) {
+            gdn_idx = j;
+            break;
         }
     }
+    if (gdn_idx < 0) {
+        return 0;
+    }
+    ggml_tensor * gdn = cgraph->nodes[gdn_idx];
 
-    ggml_tensor ** nd  = cgraph->nodes + i;
-    ggml_tensor *  gdn = nd[9];
+    // unwrap each gdn source through views, reshapes and pads to its prologue op
+    const auto unwrap = [](ggml_tensor * t) {
+        while (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PAD) {
+            t = t->op == GGML_OP_VIEW ? t->view_src : t->src[0];
+        }
+        return t;
+    };
+    const ggml_tensor * q_scale  = unwrap(gdn->src[0]);
+    const ggml_tensor * k_scale  = unwrap(gdn->src[1]);
+    const ggml_tensor * g_mul    = unwrap(gdn->src[3]);
+    const ggml_tensor * beta_sig = unwrap(gdn->src[4]);
+    if (q_scale->op != GGML_OP_SCALE || q_scale->src[0]->op != GGML_OP_RMS_NORM ||
+        k_scale->op != GGML_OP_SCALE || k_scale->src[0]->op != GGML_OP_RMS_NORM ||
+        g_mul->op != GGML_OP_MUL || g_mul->src[0]->op != GGML_OP_UNARY ||
+        g_mul->src[0]->src[0]->op != GGML_OP_ADD || beta_sig->op != GGML_OP_UNARY ||
+        ggml_get_unary_op(g_mul->src[0]) != GGML_UNARY_OP_SOFTPLUS ||
+        ggml_get_unary_op(beta_sig) != GGML_UNARY_OP_SIGMOID) {
+        return 0;
+    }
+    const ggml_tensor * add   = g_mul->src[0]->src[0];
+    const ggml_tensor * q     = q_scale->src[0]->src[0];
+    const ggml_tensor * k     = k_scale->src[0]->src[0];
+    const ggml_tensor * alpha = add->src[0];
+    const ggml_tensor * dt    = add->src[1];
+    const ggml_tensor * a     = g_mul->src[1];
+    const ggml_tensor * beta  = beta_sig->src[0];
 
-    if (nd[1]->src[0] != nd[0] || nd[3]->src[0] != nd[2] || nd[5]->src[0] != nd[4] || nd[6]->src[0] != nd[5] || nd[7]->src[0] != nd[6] ||
-        ggml_get_unary_op(nd[5]) != GGML_UNARY_OP_SOFTPLUS || ggml_get_unary_op(nd[8]) != GGML_UNARY_OP_SIGMOID ||
-        gdn->src[0] != nd[1] || gdn->src[1] != nd[3] || gdn->src[3] != nd[7] || gdn->src[4] != nd[8]) {
+    // walk a chain from a gdn source back to (not including) its raw input
+    const auto walk = [](ggml_tensor * head, const ggml_tensor * stop) {
+        std::vector<ggml_tensor *> chain;
+        for (ggml_tensor * t = head; t != nullptr && t != stop; ) {
+            chain.push_back(t);
+            t = t->op == GGML_OP_VIEW ? t->view_src : t->src[0];
+        }
+        return chain;
+    };
+
+    // the raw inputs below the prologue ops: the part views of the conv output, and the matmul outputs
+    const ggml_tensor * q_in = q_scale->src[0]->src[0];
+    const ggml_tensor * k_in = k_scale->src[0]->src[0];
+    const ggml_tensor * a_in = add->src[0];
+    const ggml_tensor * b_in = beta_sig->src[0];
+    const auto q_chain    = walk(gdn->src[0], q_in);
+    const auto k_chain    = walk(gdn->src[1], k_in);
+    const auto g_chain    = walk(gdn->src[3], a_in);
+    const auto beta_chain = walk(gdn->src[4], b_in);
+    // the value chain ends in the square-state pad, or in a plain reshape of the raw value;
+    // v is the reshape below the pad (or the reshape itself): the raw 2d matmul output has
+    // degenerate nb[2]/nb[3] that the kernel's per-dim strides must not use
+    const auto v_chain = [&] {
+        std::vector<ggml_tensor *> chain;
+        for (ggml_tensor * t = gdn->src[2]; t != nullptr; ) {
+            chain.push_back(t);
+            if (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE) {
+                const ggml_tensor * below = t->op == GGML_OP_VIEW ? t->view_src : t->src[0];
+                if (below->op != GGML_OP_VIEW && below->op != GGML_OP_RESHAPE && below->op != GGML_OP_PAD) {
+                    break;
+                }
+                t = const_cast<ggml_tensor *>(below);
+            } else if (t->op == GGML_OP_PAD) {
+                t = t->src[0];
+            } else {
+                break;
+            }
+        }
+        return chain;
+    }();
+    const ggml_tensor * v_last = v_chain.empty() ? nullptr : v_chain.back();
+    const ggml_tensor * v = v_last != nullptr && v_last->op == GGML_OP_PAD ? v_last->src[0] : v_last;
+    if (v == nullptr) {
         return 0;
     }
 
-    const ggml_tensor * q     = nd[0]->src[0];
-    const ggml_tensor * k     = nd[2]->src[0];
-    const ggml_tensor * v     = gdn->src[2];
-    const ggml_tensor * alpha = nd[4]->src[0];
-    const ggml_tensor * dt    = nd[4]->src[1];
-    const ggml_tensor * a     = nd[6]->src[1];
-    const ggml_tensor * beta  = nd[8]->src[0];
-
-    const int64_t S_v      = v->ne[0];
-    const int64_t H        = v->ne[1];
-    const int64_t n_tokens = v->ne[2];
-    const int64_t n_seqs   = v->ne[3];
+    // householder steps per token, from the q pad (dim 2 left pad, lp2) or the g pad (dim 1 right pad, rp1)
+    int r_steps = 1;
+    for (const ggml_tensor * t : q_chain) {
+        if (t->op == GGML_OP_PAD) {
+            r_steps = (int) ggml_get_op_params_i32(t, 4) + 1;
+        }
+    }
+    for (const ggml_tensor * t : g_chain) {
+        if (t->op == GGML_OP_PAD) {
+            r_steps = (int) ggml_get_op_params_i32(t, 3) + 1;
+        }
+    }
+    if (r_steps < 1) {
+        return 0;
+    }
+    const int v_width = (int) v->ne[0];
+    const int64_t S_v = gdn->src[2]->ne[0];
+    const int64_t H   = gdn->src[2]->ne[1];
+    const int64_t n_steps = gdn->src[2]->ne[2];
+    const int64_t n_seqs  = gdn->src[2]->ne[3];
 
     // q, k and their norms are F32 or BF16, the rest is F32
     const ggml_type type_qk = q->type;
     if (type_qk != GGML_TYPE_F32 && type_qk != GGML_TYPE_BF16) {
         return 0;
     }
-    for (int j = 0; j < n; ++j) {
-        if (nd[j]->type != (j < 4 ? type_qk : GGML_TYPE_F32)) {
-            return 0;
-        }
-    }
-    for (const ggml_tensor * t : { q, k }) {
+    for (const ggml_tensor * t : { q, k, q_scale, k_scale }) {
         if (t->type != type_qk || t->nb[0] != ggml_type_size(type_qk)) {
             return 0;
         }
@@ -1878,60 +1946,90 @@ static int ggml_cuda_try_fuse_gdn_prologue(ggml_backend_cuda_context * cuda_ctx,
     }
 
     // the kernel norms a row of 128 values per warp, as the rms_norm kernel does for aligned rows
-    if (S_v != 128 || q->ne[0] != S_v ||
-        !ggml_are_same_shape(q, nd[1]) || !ggml_are_same_shape(k, nd[3]) || !ggml_are_same_stride(q, k) ||
-        !ggml_cuda_is_aligned(q, 16) || !ggml_cuda_is_aligned(k, 16) ||
-        (uintptr_t) nd[1]->data % 16 != 0 || (uintptr_t) nd[3]->data % 16 != 0 ||
-        ggml_get_op_params_f32(nd[0], 0) != ggml_get_op_params_f32(nd[2], 0) ||
-        ggml_get_op_params_f32(nd[1], 0) != ggml_get_op_params_f32(nd[3], 0) ||
-        ggml_get_op_params_f32(nd[1], 1) != 0.0f || ggml_get_op_params_f32(nd[3], 1) != 0.0f) {
+    if (S_v != 128 || q->ne[0] != S_v || k->ne[0] != S_v || !ggml_are_same_shape(q, q_scale) ||
+        !ggml_are_same_shape(k, k_scale) || !ggml_cuda_is_aligned(q, 16) || !ggml_cuda_is_aligned(k, 16) ||
+        (uintptr_t) q_scale->data % 16 != 0 || (uintptr_t) k_scale->data % 16 != 0 ||
+        ggml_get_op_params_f32(q_scale->src[0], 0) != ggml_get_op_params_f32(k_scale->src[0], 0) ||
+        ggml_get_op_params_f32(q_scale, 0) != ggml_get_op_params_f32(k_scale, 0) ||
+        ggml_get_op_params_f32(q_scale, 1) != 0.0f || ggml_get_op_params_f32(k_scale, 1) != 0.0f) {
         return 0;
     }
 
-    // the gate and beta are one value per head, alpha is read with the strides of beta
-    if (nd[7]->ne[0] != 1 || nd[7]->ne[1] != H || nd[7]->ne[2] != n_tokens || nd[7]->ne[3] != n_seqs || !ggml_are_same_shape(nd[7], beta) ||
-        alpha->ne[0] != H || alpha->ne[1] != n_tokens || alpha->ne[2] != n_seqs || alpha->ne[3] != 1 ||
-        !ggml_are_same_shape(alpha, nd[4]) || !ggml_are_same_shape(alpha, nd[6]) ||
-        alpha->nb[0] != beta->nb[1] || alpha->nb[1] != beta->nb[2] || alpha->nb[2] != beta->nb[3] ||
-        !ggml_is_contiguous(dt) || !ggml_is_contiguous(a) || dt->ne[0] != H || ggml_nelements(dt) != H || a->ne[0] != H || ggml_nelements(a) != H) {
-        return 0;
+    // the gate and beta are one value per head; the raw alpha and beta are per token when r_steps > 1
+    // the raw q, k and value are [width, h, steps, n_tokens] over the flat token dim (t*s tokens)
+    const int64_t n_tokens_total = (n_steps / r_steps) * n_seqs;
+    if (r_steps > 1) {
+        if (q->ne[2] != 1 || k->ne[2] != r_steps || v->ne[1] != H || v->ne[2] != r_steps ||
+            q->ne[3] != n_tokens_total || k->ne[3] != n_tokens_total || v->ne[3] != n_tokens_total ||
+            q->nb[1] != k->nb[1] || q->nb[2] != k->nb[2] ||
+            alpha->ne[0] != H || alpha->ne[1] != n_tokens_total || alpha->ne[2] != 1 || alpha->ne[3] != 1 ||
+            beta->ne[0] != H*r_steps || beta->ne[1] != n_tokens_total || beta->ne[2] != 1 || beta->ne[3] != 1 ||
+            !ggml_are_same_shape(alpha, add) || !ggml_is_contiguous(dt) || !ggml_is_contiguous(a) ||
+            dt->ne[0] != H || ggml_nelements(dt) != H || a->ne[0] != H || ggml_nelements(a) != H ||
+            n_steps % r_steps != 0) {
+            return 0;
+        }
+    } else {
+        if (v_width != S_v || !ggml_are_same_stride(q, k) ||
+            alpha->ne[0] != H || alpha->ne[1] != n_steps || alpha->ne[2] != n_seqs || alpha->ne[3] != 1 ||
+            !ggml_are_same_shape(alpha, add) || !ggml_are_same_shape(alpha, g_mul) ||
+            alpha->nb[0] != beta->nb[1] || alpha->nb[1] != beta->nb[2] || alpha->nb[2] != beta->nb[3] ||
+            !ggml_is_contiguous(dt) || !ggml_is_contiguous(a) || dt->ne[0] != H || ggml_nelements(dt) != H ||
+            a->ne[0] != H || ggml_nelements(a) != H) {
+            return 0;
+        }
     }
 
     // only together with the stores, and only where the kernel with the prologue runs
     ggml_cuda_gated_delta_net_fused_cache cache;
-    const int skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i + n - 1, cache);
+    const int skip = ggml_cuda_try_gdn_cache_fusion(cgraph, gdn_idx, cache);
     if (skip == 0 || !ggml_cuda_gated_delta_net_prologue_supported(cuda_ctx->device, gdn, cache)) {
         return 0;
     }
 
-    // the group: the nodes above, the stores and their views of the gdn output, k, the gate and beta
-    int     idxs[31];
-    ggml_op ops_ext[31];
-    int     outs[8];
+    // the group: the gathered chain nodes, then the gdn; the nodes after the gdn (views and
+    // store copies) are absorbed by the cache fusion and skipped by the returned span.
+    // can_fuse runs on the chain + gdn only: the state store's view_src is the persistent
+    // state view (external by design), and a view of the conv output reads through it, so
+    // neither can be in the checked group
+    int     idxs[32];
+    ggml_op ops_ext[32];
     int     n_sub = 0;
-    int     n_out = 0;
-    for (int j = 0; j < n; ++j) {
-        idxs[n_sub]      = i + j;
-        ops_ext[n_sub++] = ops[j];
+    std::vector<int> chain_idx;
+    for (const auto * chain : { &q_chain, &k_chain, &g_chain, &beta_chain, &v_chain }) {
+        for (ggml_tensor * t : *chain) {
+            const int idx = ggml_cuda_node_idx(cgraph, t, i, gdn_idx);
+            if (idx < 0) {
+                return 0;
+            }
+            chain_idx.push_back(idx);
+        }
     }
-    outs[n_out++] = i + n - 1;
-    for (int j = i + n; j <= i + n - 1 + skip; ++j) {
-        const ggml_tensor * t = cgraph->nodes[j];
-        const bool is_store = t->op == GGML_OP_CPY;
-        const bool is_view  = t->op == GGML_OP_VIEW && (t->view_src == gdn || t->view_src == nd[3] || t->view_src == nd[6] || t->view_src == nd[8]);
-        if (!is_store && !is_view) {
+    std::sort(chain_idx.begin(), chain_idx.end());
+    chain_idx.erase(std::unique(chain_idx.begin(), chain_idx.end()), chain_idx.end());
+    if (chain_idx.empty() || chain_idx.front() != i || chain_idx.back() != gdn_idx - 1 ||
+        (int) chain_idx.size() != gdn_idx - i) {
+        return 0;
+    }
+    const auto in_chain = [&](const ggml_tensor * t) {
+        for (int idx : chain_idx) {
+            if (cgraph->nodes[idx] == t) { return true; }
+        }
+        return false;
+    };
+    for (int idx : chain_idx) {
+        const ggml_tensor * node = cgraph->nodes[idx];
+        // a view of an external tensor (the conv output) is a no-op; the kernel reads through it
+        if (node->op == GGML_OP_VIEW && !in_chain(node->view_src)) {
             continue;
         }
-        if (n_sub == 31 || n_out == 8) {
-            return 0;
-        }
-        idxs[n_sub]      = j;
-        ops_ext[n_sub++] = t->op;
-        if (is_store) {
-            outs[n_out++] = j;
-        }
+        idxs[n_sub]      = idx;
+        ops_ext[n_sub++] = node->op;
     }
-    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n_sub, ops_ext, outs, n_out)) {
+    idxs[n_sub]      = gdn_idx;
+    ops_ext[n_sub++] = GGML_OP_GATED_DELTA_NET;
+    const int outs[1] = { gdn_idx };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n_sub, ops_ext, outs, 1)) {
         return 0;
     }
 
@@ -1944,18 +2042,23 @@ static int ggml_cuda_try_fuse_gdn_prologue(ggml_backend_cuda_context * cuda_ctx,
     ggml_cuda_gated_delta_net_prologue pro = {};
     pro.q        = q;
     pro.k        = k;
-    pro.eps      = ggml_get_op_params_f32(nd[0], 0);
-    pro.qk_scale = ggml_get_op_params_f32(nd[1], 0);
+    pro.v        = v;
+    pro.eps      = ggml_get_op_params_f32(q_scale->src[0], 0);
+    pro.qk_scale = ggml_get_op_params_f32(q_scale, 0);
     pro.beta     = (const float *) beta->data;
     pro.sb1      = beta->nb[1]/sizeof(float);
     pro.sb2      = beta->nb[2]/sizeof(float);
     pro.sb3      = beta->nb[3]/sizeof(float);
+    pro.beta_token_stride = beta->nb[1]/sizeof(float);
     pro.alpha    = (const float *) alpha->data;
+    pro.alpha_token_stride = alpha->nb[1]/sizeof(float);
     pro.dt       = (const float *) dt->data;
     pro.a        = (const float *) a->data;
+    pro.r_steps  = r_steps;
+    pro.v_width  = v_width;
 
     ggml_cuda_op_gated_delta_net_prologue(*cuda_ctx, gdn, cache, pro);
-    return n - 1 + skip;
+    return gdn_idx + skip - i;
 }
 
 // gather the nodes of ggml_cuda_try_fuse_gdn_prologue in front of the gdn at gdn_idx, and keep what the kernel reads
@@ -1966,29 +2069,69 @@ static void ggml_cuda_gather_gdn_prologue(ggml_cgraph * cgraph, int gdn_idx, ggm
         return;
     }
 
-    const ggml_tensor * q    = gdn->src[0];
-    const ggml_tensor * k    = gdn->src[1];
-    const ggml_tensor * gate = gdn->src[3];
-    const ggml_tensor * beta = gdn->src[4];
-    if (q->op != GGML_OP_SCALE || q->src[0]->op != GGML_OP_RMS_NORM || k->op != GGML_OP_SCALE || k->src[0]->op != GGML_OP_RMS_NORM ||
-        gate->op != GGML_OP_RESHAPE || gate->src[0]->op != GGML_OP_MUL || gate->src[0]->src[0]->op != GGML_OP_UNARY ||
-        gate->src[0]->src[0]->src[0]->op != GGML_OP_ADD || beta->op != GGML_OP_UNARY) {
+    // the chains may carry view, reshape and pad nodes between the prologue ops and the gdn
+    const auto unwrap = [](const ggml_tensor * t) {
+        while (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PAD) {
+            t = t->op == GGML_OP_VIEW ? t->view_src : t->src[0];
+        }
+        return t;
+    };
+
+    const ggml_tensor * q_scale = unwrap(gdn->src[0]);
+    const ggml_tensor * k_scale = unwrap(gdn->src[1]);
+    const ggml_tensor * mul     = unwrap(gdn->src[3]);
+    const ggml_tensor * beta    = unwrap(gdn->src[4]);
+    if (q_scale->op != GGML_OP_SCALE || q_scale->src[0]->op != GGML_OP_RMS_NORM ||
+        k_scale->op != GGML_OP_SCALE || k_scale->src[0]->op != GGML_OP_RMS_NORM ||
+        mul->op != GGML_OP_MUL || mul->src[0]->op != GGML_OP_UNARY ||
+        mul->src[0]->src[0]->op != GGML_OP_ADD || beta->op != GGML_OP_UNARY) {
         return;
     }
-    const ggml_tensor * mul = gate->src[0];
     const ggml_tensor * add = mul->src[0]->src[0];
 
+    // collect every chain node from each gdn source back to (not including) its raw input
+    std::vector<const ggml_tensor *> chain;
+    const auto collect = [&](const ggml_tensor * head, const ggml_tensor * stop) {
+        for (const ggml_tensor * t = head; t != nullptr && t != stop; ) {
+            chain.push_back(t);
+            t = t->op == GGML_OP_VIEW ? t->view_src : t->src[0];
+        }
+    };
+    collect(gdn->src[0], q_scale->src[0]->src[0]);
+    collect(gdn->src[1], k_scale->src[0]->src[0]);
+    collect(gdn->src[3], add->src[0]);
+    collect(gdn->src[4], beta->src[0]);
+    // the value chain is views, reshapes and pads only, down to the raw value reshape
+    ggml_tensor * v_raw = nullptr;
+    for (const ggml_tensor * t = gdn->src[2]; t != nullptr; ) {
+        chain.push_back(t);
+        if (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE) {
+            const ggml_tensor * below = t->op == GGML_OP_VIEW ? t->view_src : t->src[0];
+            if (below->op != GGML_OP_VIEW && below->op != GGML_OP_RESHAPE && below->op != GGML_OP_PAD) {
+                v_raw = const_cast<ggml_tensor *>(below);
+                break;
+            }
+            t = below;
+        } else if (t->op == GGML_OP_PAD) {
+            t = t->src[0];
+        } else {
+            break;
+        }
+    }
+
     std::vector<int> moved;
-    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ q->src[0], q, k->src[0], k, add, mul->src[0], mul, gate, beta }) {
-        const int idx = ggml_cuda_node_idx(cgraph, t, moved.empty() ? gdn_idx - 128 : moved.back() + 1, gdn_idx);
+    for (const ggml_tensor * t : chain) {
+        const int idx = ggml_cuda_node_idx(cgraph, t, 0, gdn_idx);
         if (idx < 0) {
             return;
         }
         moved.push_back(idx);
     }
+    std::sort(moved.begin(), moved.end());
+    moved.erase(std::unique(moved.begin(), moved.end()), moved.end());
 
     if (ggml_cuda_gather_nodes(cgraph, moved, gdn_idx, nullptr)) {
-        for (ggml_tensor * t : { q->src[0]->src[0], k->src[0]->src[0], add->src[0], beta->src[0] }) {
+        for (ggml_tensor * t : { q_scale->src[0]->src[0], k_scale->src[0]->src[0], add->src[0], beta->src[0], v_raw }) {
             params->add_alloc_dep(params->user_data, t, gdn);
         }
     }

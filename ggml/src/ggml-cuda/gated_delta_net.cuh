@@ -23,13 +23,18 @@ void ggml_cuda_op_gated_delta_net_fused_cache(ggml_backend_cuda_context & ctx, g
 struct ggml_cuda_gated_delta_net_prologue {
     const ggml_tensor * q;        // the raw rows, of the type of the q of the gdn
     const ggml_tensor * k;
+    const ggml_tensor * v;        // the raw value rows, before the square-state pad (only with r_steps > 1)
     float               eps;      // of the rms_norm
     float               qk_scale; // of the scale after it
-    const float *       beta;
+    const float *       beta;     // the logits, [h*r, n_tokens] when r_steps > 1
     int64_t             sb1, sb2, sb3;
+    int64_t             beta_token_stride; // dim-1 stride of a 2d beta (only with r_steps > 1)
     const float *       alpha;
+    int64_t             alpha_token_stride; // dim-1 stride of a 2d alpha (only with r_steps > 1)
     const float *       dt;       // [H]
     const float *       a;        // [H]
+    int                 r_steps;  // householder steps per token (1 = per-step layout, no pads)
+    int                 v_width;  // unpadded value width (S_v when r_steps <= 1)
 };
 
 // whether dst with these fused stores runs the kernel that takes the tokens one by one, the only one with a prologue

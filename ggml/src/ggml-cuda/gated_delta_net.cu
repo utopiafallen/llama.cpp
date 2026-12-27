@@ -33,6 +33,10 @@ struct gdn_replay_args {
     float           qk_scale;
     const float *   dt;
     const float *   a;
+    int             r_steps;  // householder steps per token (1 = per-step layout, no pads)
+    int             v_width;  // unpadded value width (S_v when r_steps <= 1)
+    int64_t         beta_token_stride; // dim-1 stride of a 2d beta (only with r_steps > 1)
+    int64_t         alpha_token_stride; // dim-1 stride of a 2d alpha (only with r_steps > 1)
 };
 
 // the scale of rms_norm_f32<T, 32, 1, true> for a row of 128 values, with the same order of the sums
@@ -63,6 +67,7 @@ gated_delta_net_cuda(const T *     q,
                                      int64_t       sq1,
                                      int64_t       sq2,
                                      int64_t       sq3,
+                                     int64_t       sq3k,
                                      int64_t       sv1,
                                      int64_t       sv2,
                                      int64_t       sv3,
@@ -163,15 +168,50 @@ gated_delta_net_cuda(const T *     q,
     }
 
     for (int t = 0; t < n_tokens; t++) {
-        const T * q_t = q + iq3 * sq3 + t * sq2 + iq1 * sq1;
-        const T * k_t = k + iq3 * sq3 + t * sq2 + iq1 * sq1;
-        const T * v_t = v + sequence * sv3 + t * sv2 + h_idx * sv1;
+        // with householder steps the q and g rows are per token, not per step: q lives on the last
+        // step of a token, g on the first; k and v stay per step
+        const bool householder = prologue && rep.r_steps > 1;
+        const int token = householder ? t / rep.r_steps : t;
+        const int step  = householder ? t % rep.r_steps : 0;
 
+        const T * q_t;
+        const T * k_t;
+        const T * v_t;
+        if (householder) {
+            // raw q is [d, h, 1, n_tokens] and raw k is [d, h, r, n_tokens]: index both by global token
+            const int64_t gidx = (int64_t) sequence * (n_tokens / rep.r_steps) + token;
+            q_t = q + gidx * sq3 + iq1 * sq1;
+            k_t = k + gidx * sq3k + step * sq2 + iq1 * sq1;
+            // raw value is [v, h, r, n_tokens] over the flat token dim: index by global token and step
+            v_t = v + gidx * sv3 + step * sv2 + h_idx * sv1;
+        } else {
+            q_t = q + iq3 * sq3 + t * sq2 + iq1 * sq1;
+            k_t = k + iq3 * sq3k + t * sq2 + iq1 * sq1;
+            v_t = v + sequence * sv3 + t * sv2 + h_idx * sv1;
+        }
+
+        float beta_val;
+        float g_log = 0.0f;
         const int64_t gb_offset = sequence * sb3 + t * sb2 + h_idx * sb1;
-        const float * beta_t = beta + gb_offset;
-        const float * g_t    = g    + gb_offset * (KDA ? S_v : 1);
-
-        float beta_val = *beta_t;
+        // with a prologue the g pointer is the raw alpha (stride 1); otherwise it is the g tensor
+        const float * g_t = g + gb_offset * (prologue ? 1 : (KDA ? S_v : 1));
+        if constexpr (prologue && !KDA) {
+            if (rep.r_steps > 1) {
+                // beta is [h*r, n_tokens] step-major, alpha is [h, n_tokens] per token;
+                // the token strides are dim-1 strides: element = row + col * stride
+                const int64_t t_per_seq = n_tokens / rep.r_steps;
+                beta_val = *(beta + (int64_t) (step * H + h_idx) + (sequence * t_per_seq + token) * rep.beta_token_stride);
+                g_log = step == 0 ? *(g + h_idx + (sequence * t_per_seq + token) * rep.alpha_token_stride) : 0.0f;
+            } else {
+                beta_val = *(beta + gb_offset);
+                g_log = *g_t;
+            }
+        } else {
+            beta_val = *(beta + gb_offset);
+            if constexpr (!KDA) {
+                g_log = *g_t;
+            }
+        }
 
         // Cache k and q in registers
         float k_reg[rows_per_lane];
@@ -183,10 +223,8 @@ gated_delta_net_cuda(const T *     q,
             q_reg[r] = ggml_cuda_cast<float>(q_t[i]);
         }
 
-        [[maybe_unused]] float g_log = 0.0f;
-        if constexpr (!KDA) {
-            g_log = *g_t;
-        }
+        // the unpadded value is zero past its width, as the pad would have written
+        const float v_col_val = (prologue && rep.r_steps > 1 && col >= rep.v_width) ? 0.0f : ggml_cuda_cast<float>(v_t[col]);
 
         if constexpr (prologue) {
             // each step rounds as the op it stands for, to T
@@ -200,11 +238,20 @@ gated_delta_net_cuda(const T *     q,
                 q_reg[r] = round_t(scale_q * q_reg[r]);
                 q_reg[r] = round_t(q_reg[r] * rep.qk_scale);
             }
+            if (rep.r_steps > 1 && step != rep.r_steps - 1) {
+                // q is zero on every step but the last of a token
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    q_reg[r] = 0.0f;
+                }
+            }
 
             beta_val = 1.0f / (1.0f + expf(-beta_val));
 
-            const float alpha = g_log + rep.dt[h_idx];
-            g_log = ((alpha > 20.0f) ? alpha : log1pf(expf(alpha))) * rep.a[h_idx];
+            if (rep.r_steps <= 1 || step == 0) {
+                const float alpha = g_log + rep.dt[h_idx];
+                g_log = ((alpha > 20.0f) ? alpha : log1pf(expf(alpha))) * rep.a[h_idx];
+            }
         }
 
         if constexpr (replay && !KDA) {
@@ -219,7 +266,7 @@ gated_delta_net_cuda(const T *     q,
                     }
                 }
                 if (lane_in_col == 0) {
-                    rep.st[1][sequence * rep.st3[1] + t * rep.st2[1] + h_idx * S_v + col] = ggml_cuda_cast<float>(v_t[col]);
+                    rep.st[1][sequence * rep.st3[1] + t * rep.st2[1] + h_idx * S_v + col] = v_col_val;
                 }
                 if (first && lane_in_col == 0) {
                     rep.st[2][sequence * rep.st3[2] + t * rep.st2[2] + h_idx] = g_log;
@@ -240,7 +287,7 @@ gated_delta_net_cuda(const T *     q,
             float kv_col = warp_reduce_sum<lanes_per_col>(kv_shard);
 
             // delta[col] = (v[col] - g * kv[col]) * beta
-            float delta_col = (ggml_cuda_cast<float>(v_t[col]) - g_val * kv_col) * beta_val;
+            float delta_col = (v_col_val - g_val * kv_col) * beta_val;
 
             // fused: S[i][col] = g * S[i][col] + k[i] * delta[col]
             // attn[col] = (S^T @ q)[col] = sum_i S[i][col] * q[i]
@@ -327,7 +374,7 @@ static void launch_gated_delta_net(
         const float * g_d, const float * b_d, const float * s_d,
         float * dst_d, float * state_d,
         int64_t S_v,   int64_t H, int64_t n_tokens, int64_t n_seqs,
-        int64_t sq1,   int64_t sq2, int64_t sq3,
+        int64_t sq1,   int64_t sq2, int64_t sq3, int64_t sq3k,
         int64_t sv1,   int64_t sv2, int64_t sv3,
         int64_t sb1,   int64_t sb2, int64_t sb3,
         int64_t neqk1, int64_t rq3,
@@ -355,7 +402,7 @@ static void launch_gated_delta_net(
             GGML_ASSERT(S_v == 128);
             ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, false, false, replay, gdn_cols_per_warp, true>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
-                n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                n_tokens, n_seqs, sq1, sq2, sq3, sq3k, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
             return;
         }
@@ -365,26 +412,26 @@ static void launch_gated_delta_net(
         case 16:
             ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 16, KDA, keep_rs_t, replay>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
-                n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                n_tokens, n_seqs, sq1, sq2, sq3, sq3k, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
             break;
         case 32:
             ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 32, KDA, keep_rs_t, replay>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
-                n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                n_tokens, n_seqs, sq1, sq2, sq3, sq3k, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
             break;
         case 64: {
             ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 64, KDA, keep_rs_t, replay>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
-                n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                n_tokens, n_seqs, sq1, sq2, sq3, sq3k, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
             break;
         }
         case 128: {
             ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, KDA, keep_rs_t, replay>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
-                n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                n_tokens, n_seqs, sq1, sq2, sq3, sq3k, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
             break;
         }
@@ -483,17 +530,27 @@ static void ggml_cuda_op_gated_delta_net_t(
     GGML_ASSERT(neq1 == nek1);
     const int64_t neqk1 = neq1;
 
-    GGML_ASSERT(neq3 > 0 && nev3 >= neq3 && nev3 % neq3 == 0);
-    GGML_ASSERT(nek3 == neq3);
-    const int64_t rq3 = nev3 / neq3;
-
     // with a prologue the kernel reads what the q, k, g and beta nodes read
+    const bool householder = pro && pro->r_steps > 1;
     const ggml_tensor * q_rows = pro ? pro->q : src_q;
     const ggml_tensor * k_rows = pro ? pro->k : src_k;
+    const ggml_tensor * v_rows = householder ? pro->v : src_v;
+
+    // with householder steps the raw q and k are per token, not per step: their sequence strides
+    // differ by r_steps, and the kernel indexes them by global token instead of by sequence
+    int64_t rq3;
+    if (householder) {
+        GGML_ASSERT(q_rows->ne[2] == 1 && k_rows->ne[2] == pro->r_steps);
+        rq3 = 1;
+    } else {
+        GGML_ASSERT(neq3 > 0 && nev3 >= neq3 && nev3 % neq3 == 0);
+        GGML_ASSERT(nek3 == neq3);
+        rq3 = nev3 / neq3;
+    }
     GGML_ASSERT(q_rows->type == src_q->type && k_rows->type == src_q->type);
     const T *     q_d = (const T *) q_rows->data;
     const T *     k_d = (const T *) k_rows->data;
-    const T *     v_d = (const T *) src_v->data;
+    const T *     v_d = (const T *) v_rows->data;
     const float * g_d = pro ? pro->alpha : (const float *) src_g->data;
     const float * b_d = pro ? pro->beta  : (const float *) src_beta->data;
 
@@ -502,23 +559,28 @@ static void ggml_cuda_op_gated_delta_net_t(
 
     GGML_ASSERT(ggml_is_contiguous_rows(q_rows));
     GGML_ASSERT(ggml_is_contiguous_rows(k_rows));
-    GGML_ASSERT(ggml_is_contiguous_rows(src_v));
-    GGML_ASSERT(ggml_are_same_stride(q_rows, k_rows));
+    GGML_ASSERT(ggml_is_contiguous_rows(v_rows));
+    if (householder) {
+        GGML_ASSERT(q_rows->nb[0] == k_rows->nb[0] && q_rows->nb[1] == k_rows->nb[1] && q_rows->nb[2] == k_rows->nb[2]);
+    } else {
+        GGML_ASSERT(ggml_are_same_stride(q_rows, k_rows));
+    }
     GGML_ASSERT(src_g->ne[0] == 1 || kda);
     GGML_ASSERT(ggml_is_contiguous(src_g));
     GGML_ASSERT(ggml_is_contiguous(src_beta));
     GGML_ASSERT(ggml_is_contiguous(src_state));
 
     // strides in elements (beta strides used for both g and beta offset computation)
-    const int64_t sq1 = q_rows->nb[1] / sizeof(T);
-    const int64_t sq2 = q_rows->nb[2] / sizeof(T);
-    const int64_t sq3 = q_rows->nb[3] / sizeof(T);
-    const int64_t sv1 = nbv1 / sizeof(T);
-    const int64_t sv2 = nbv2 / sizeof(T);
-    const int64_t sv3 = nbv3 / sizeof(T);
-    const int64_t sb1 = pro ? pro->sb1 : nbb1 / sizeof(float);
-    const int64_t sb2 = pro ? pro->sb2 : nbb2 / sizeof(float);
-    const int64_t sb3 = pro ? pro->sb3 : nbb3 / sizeof(float);
+    const int64_t sq1  = q_rows->nb[1] / sizeof(T);
+    const int64_t sq2  = q_rows->nb[2] / sizeof(T);
+    const int64_t sq3  = q_rows->nb[3] / sizeof(T);
+    const int64_t sq3k = k_rows->nb[3] / sizeof(T);
+    const int64_t sv1  = v_rows->nb[1] / sizeof(T);
+    const int64_t sv2  = v_rows->nb[2] / sizeof(T);
+    const int64_t sv3  = v_rows->nb[3] / sizeof(T);
+    const int64_t sb1  = pro ? pro->sb1 : nbb1 / sizeof(float);
+    const int64_t sb2  = pro ? pro->sb2 : nbb2 / sizeof(float);
+    const int64_t sb3  = pro ? pro->sb3 : nbb3 / sizeof(float);
 
     const float scale = 1.0f / sqrtf((float) S_v);
 
@@ -570,7 +632,7 @@ static void ggml_cuda_op_gated_delta_net_t(
 
 #define GDN_LAUNCH_N(KDA, KEEP, REPLAY, N_TOKENS, REP) \
     launch_gated_delta_net<T, KDA, KEEP, REPLAY>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, \
-        S_v, H, N_TOKENS, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, \
+        S_v, H, N_TOKENS, n_seqs, sq1, sq2, sq3, sq3k, sv1, sv2, sv3, \
         sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, REP, stream)
 #define GDN_LAUNCH(KDA, KEEP, REPLAY) GDN_LAUNCH_N(KDA, KEEP, REPLAY, n_tokens, rep)
 
@@ -580,13 +642,17 @@ static void ggml_cuda_op_gated_delta_net_t(
         rep.qk_scale = pro->qk_scale;
         rep.dt       = pro->dt;
         rep.a        = pro->a;
+        rep.r_steps  = pro->r_steps;
+        rep.v_width  = pro->v_width;
+        rep.beta_token_stride = pro->beta_token_stride;
+        rep.alpha_token_stride = pro->alpha_token_stride;
         if (src_pend) {
             launch_gated_delta_net<T, false, false, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
-                S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sq3k, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, rep, stream, /*prologue =*/ true);
         } else {
             launch_gated_delta_net<T, false, false, false>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
-                S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sq3k, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, rep, stream, /*prologue =*/ true);
         }
         return;
