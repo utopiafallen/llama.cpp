@@ -1714,6 +1714,20 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ false,
         });
+
+        // warm the block decode at the configured shape: its graph capture (and
+        // first kernel loads) otherwise lands in the first generation round
+        {
+            auto * ctx_dft = this->params.ctx_dft;
+            common_batch warm(ctx_dft);
+            for (int32_t i = 0; i <= n_max; ++i) {
+                warm.add(mask_token_id, i, 0, true);
+            }
+            if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, warm.get()) == 0) {
+                (void) llama_get_embeddings_nextn(ctx_dft);
+            }
+            llama_memory_seq_rm(llama_get_memory(ctx_dft), 0, -1, -1);
+        }
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
