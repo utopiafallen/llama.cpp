@@ -66,9 +66,14 @@ uint64_t llama_io_read_prefetch::push(uint64_t pos, size_t size, void * dst, boo
         throw std::runtime_error("llama_io_read_prefetch: push after finish");
     }
     const uint64_t item = tail; // the caller is the sole writer of tail
-    // the caller is both producer and consumer, so claiming while the ring is
-    // full would wait on itself
-    GGML_ASSERT(item - head < N_SLOTS);
+    // wait for a free ring slot: the worker drains independently, so
+    // spinning on head here cannot deadlock
+    while (item - head.load(std::memory_order_acquire) >= N_SLOTS) {
+        if (failed) {
+            std::rethrow_exception(eptr);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(0));
+    }
     const size_t s = (size_t) (item % N_SLOTS);
     slots[s].pos  = pos;
     slots[s].size = size;
@@ -214,20 +219,26 @@ uint64_t llama_io_write_prefetch::push(uint64_t pos, size_t size, const uint8_t 
     if (done) {
         throw std::runtime_error("llama_io_write_prefetch: push after finish");
     }
-    const uint64_t item = tail.load(std::memory_order_relaxed); // the caller is the sole writer of tail
     if (!on) {
         // synchronous path: write inline and advance both cursors so the
         // wait_ready() contract stays valid
         const int64_t t0 = (int64_t) now_us();
         write_item(pos, size, src);
         t_write_us += (size_t) ((int64_t) now_us() - t0);
+        const uint64_t item = tail.load(std::memory_order_relaxed);
         head.store(item + 1, std::memory_order_relaxed);
         tail.store(item + 1, std::memory_order_relaxed);
         return item;
     }
-    // the caller is both producer and consumer, so claiming while the ring
-    // is full would wait on itself
-    GGML_ASSERT(item - head < N_SLOTS);
+    // wait for a free ring slot: the worker drains independently, so
+    // spinning on head here cannot deadlock
+    const uint64_t item = tail.load(std::memory_order_relaxed); // the caller is the sole writer of tail
+    while (item - head.load(std::memory_order_acquire) >= N_SLOTS) {
+        if (failed) {
+            std::rethrow_exception(eptr);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(0));
+    }
     const size_t s = (size_t) (item % N_SLOTS);
     slots[s].pos  = pos;
     slots[s].size = size;

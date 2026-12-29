@@ -138,9 +138,8 @@ struct seq_diff_hash_state {
 //     stay in canonical stream order (the worker never touches the hash)
 //   - the caller's item buffers must stay alive until the pipe is finished;
 //     the caller joins the pipe (finish()/join()) before freeing them
-//   - the caller is both producer and consumer: it must not claim more than
-//     N_SLOTS items before consuming (a claim that waited for space would
-//     wait on itself)
+//   - push() waits for a free ring slot when the worker has not drained
+//     one yet (the worker advances head independently)
 //
 // There are no locks or condvars: both threads spin-wait with short sleeps
 // on the atomic cursors, and each cursor transition (release store by the
@@ -261,9 +260,8 @@ private:
 //   - the caller's item buffers must stay alive until the item is consumed;
 //     the caller waits (wait_ready) before reusing a buffer and joins the
 //     pipe (finish()/join()) before freeing it
-//   - the caller is both producer and consumer: it must not claim more than
-//     N_SLOTS items before consuming (a claim that waited for space would
-//     wait on itself)
+//   - push() waits for a free ring slot when the worker has not drained
+//     one yet (the worker advances head independently)
 //
 // The worker's idle wait and wait_ready() both spin-wait with short
 // sleeps on the atomic cursors (same protocol as the read prefetch); each
