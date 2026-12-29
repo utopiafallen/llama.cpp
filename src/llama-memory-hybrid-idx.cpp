@@ -267,7 +267,11 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
 
     // [TAG_HYBRID_IDX_STATE] the indexer section goes last, so it is a pure suffix: an old reader stops early instead of misparsing it
     if (mem_idx) {
+        const size_t before_idx = io.n_bytes();
         mem_idx->state_write(io, seq_id, flags);
+        if (const char * e = getenv("LLAMA_CKPT_DIAG"); e && atoi(e)) {
+            LLAMA_LOG_INFO("%s: seq %d flags %u idx section %zu B\n", __func__, (int) seq_id, (unsigned) flags, io.n_bytes() - before_idx);
+        }
     }
 }
 

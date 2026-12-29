@@ -2594,6 +2594,10 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
             cell_count += range.second - range.first;
         }
 
+        if (const char * e = getenv("LLAMA_CKPT_DIAG"); e && atoi(e)) {
+            LLAMA_LOG_INFO("%s: seq %d flags %u stream %u cell_count %u (C=%u)\n", __func__, (int) seq_id, (unsigned) flags, s, cell_count, (uint32_t) v_cells[s].size());
+        }
+
         io.write(&cell_count, sizeof(cell_count));
 
         // skip empty streams

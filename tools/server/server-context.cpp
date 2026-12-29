@@ -4810,6 +4810,7 @@ private:
                     callback(slot);
                 } catch (const std::exception & e) {
                     SLT_ERR(slot, "got exception: %s\n", e.what());
+                    SRV_ERR("iterate: batch.size() = %d, batch.slot_batched = %s\n", (int) batch.size(), batch.slot_batched ? "set" : "unset");
                     send_error(slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
                     slot.release();
                 }
@@ -4823,6 +4824,7 @@ private:
                 callback(*slot);
             } catch (const std::exception & e) {
                 SLT_ERR(*slot, "got exception: %s\n", e.what());
+                SRV_ERR("iterate: batch.size() = %d, batch.slot_batched = %s\n", (int) batch.size(), batch.slot_batched ? "set" : "unset");
                 send_error(*slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
                 slot->release();
             }

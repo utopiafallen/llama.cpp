@@ -5578,7 +5578,11 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
         io.write(&io_magic, sizeof(io_magic));
         io.write(&seq_id, sizeof(seq_id));
 
-        return state_seq_write_data(io, seq_id, flags);
+        const size_t measured = state_seq_write_data(io, seq_id, flags);
+        if (const char * e = getenv("LLAMA_CKPT_DIAG"); e && atoi(e)) {
+            LLAMA_LOG_INFO("%s: seq %d flags %u measured size %zu B\n", __func__, (int) seq_id, (unsigned) flags, measured);
+        }
+        return measured;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error getting state size: %s\n", __func__, err.what());
         return 0;
@@ -5597,7 +5601,11 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
         io->write(&io_magic, sizeof(io_magic));
         io->write(&seq_id, sizeof(seq_id));
 
-        return state_seq_write_data(*io, seq_id, flags);
+        const size_t n = state_seq_write_data(*io, seq_id, flags);
+        if (const char * e = getenv("LLAMA_CKPT_DIAG"); e && atoi(e)) {
+            LLAMA_LOG_INFO("%s: seq %d flags %u requested %zu B, wrote %zu B\n", __func__, (int) seq_id, (unsigned) flags, size, n);
+        }
+        return n;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
         return 0;

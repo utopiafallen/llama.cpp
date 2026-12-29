@@ -3083,12 +3083,16 @@ void common_prompt_checkpoint::update_tgt(
 
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
 
+    COM_INF("%s: seq %d flags %u measured ckpt_size %zu B\n", __func__, (int) seq_id, (unsigned) flags, ckpt_size);
+
     data_tgt.resize(ckpt_size);
 
     const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, flags);
     if (n != ckpt_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
     }
+
+    COM_INF("%s: seq %d wrote %zu B\n", __func__, (int) seq_id, n);
 }
 
 void common_prompt_checkpoint::update_dft(
@@ -3101,12 +3105,16 @@ void common_prompt_checkpoint::update_dft(
 
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
 
+    COM_INF("%s: seq %d flags %u measured ckpt_size %zu B\n", __func__, (int) seq_id, (unsigned) flags, ckpt_size);
+
     data_dft.resize(ckpt_size);
 
     const size_t n = llama_state_seq_get_data_ext(ctx, data_dft.data(), ckpt_size, seq_id, flags);
     if (n != ckpt_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
     }
+
+    COM_INF("%s: seq %d wrote %zu B\n", __func__, (int) seq_id, n);
 }
 
 bool common_prompt_checkpoint::load_tgt(

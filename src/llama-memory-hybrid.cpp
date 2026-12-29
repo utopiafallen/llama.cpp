@@ -201,8 +201,16 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid::memory_breakdo
 }
 
 void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+    const size_t before_attn = io.n_bytes();
     mem_attn->state_write(io, seq_id, flags);
+    if (const char * e = getenv("LLAMA_CKPT_DIAG"); e && atoi(e)) {
+        LLAMA_LOG_INFO("%s: seq %d flags %u attn section %zu B\n", __func__, (int) seq_id, (unsigned) flags, io.n_bytes() - before_attn);
+    }
+    const size_t before_recr = io.n_bytes();
     mem_recr->state_write(io, seq_id, flags);
+    if (const char * e = getenv("LLAMA_CKPT_DIAG"); e && atoi(e)) {
+        LLAMA_LOG_INFO("%s: seq %d flags %u recr section %zu B\n", __func__, (int) seq_id, (unsigned) flags, io.n_bytes() - before_recr);
+    }
 }
 
 void llama_memory_hybrid::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
