@@ -79,6 +79,7 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
     for (int il = 0; il < n_layer; ++il) {
         // expose per-layer residual for speculative drafts (see LLM_KV_TARGET_LAYERS).
         res->t_layer_inp[il] = inpL;
+        build_layer_inp_dev_row(il);
 
         ggml_tensor * inpSA = inpL;
 

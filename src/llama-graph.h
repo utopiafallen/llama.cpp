@@ -1191,6 +1191,8 @@ struct llm_graph_context {
     const llama_hadamard * hdmd;
 
     ggml_tensor * layer_inp_dev;
+    ggml_tensor * layer_inp_dev_idxs = nullptr; // idxs input shared by the inline layer_inp_dev writes
+    std::vector<bool> layer_inp_dev_written;     // layers already written by build_layer_inp_dev_row
     ggml_tensor * layer_inp_src;
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
@@ -1645,8 +1647,11 @@ struct llm_graph_context {
 
     void build_sampling() const;
 
-    // write enabled layer inputs into layer_inp_dev at their batch rows
-    void build_layer_inp_dev() const;
+    // write one enabled layer input into layer_inp_dev, expanded at the layer entry
+    void build_layer_inp_dev_row(size_t il);
+
+    // write the remaining enabled layer inputs into layer_inp_dev at their batch rows
+    void build_layer_inp_dev();
 
     // write the unmasked h_nextn rows into h_nextn_dev at their batch rows
     void build_h_nextn_dev() const;
