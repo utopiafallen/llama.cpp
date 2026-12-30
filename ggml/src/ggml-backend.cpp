@@ -593,6 +593,11 @@ void ggml_backend_tensor_get_2d(const struct ggml_tensor * tensor, void * data, 
     GGML_ASSERT(buf != NULL && "tensor buffer not set");
 
     if (n_copies <= 1 || buf->iface.get_tensor_2d == NULL) {
+        if (n_copies > 1 && buf->iface.get_tensor_2d == NULL) {
+            if (const char * e = getenv("LLAMA_CKPT_DIAG"); e && atoi(e)) {
+                fprintf(stderr, "CKPT_DIAG get_2d fallback n_copies=%zu size=%zu\n", n_copies, size);
+            }
+        }
         for (size_t i = 0; i < n_copies; i++) {
             ggml_backend_tensor_get(tensor, (char *) data + i*stride_data, offset + i*stride_tensor, size);
         }
@@ -688,6 +693,10 @@ void ggml_backend_tensor_get_n(const struct ggml_tensor * const * tensors, void 
         return;
     }
 
+    if (const char * e = getenv("LLAMA_CKPT_DIAG"); e && atoi(e)) {
+        fprintf(stderr, "CKPT_DIAG get_n n_tensors=%zu\n", n_tensors);
+    }
+
     std::vector<void *> data_ptrs(n_tensors);
     for (size_t i = 0; i < n_tensors; i++) {
         data_ptrs[i] = (char *) data + data_offsets[i];
@@ -708,6 +717,10 @@ void ggml_backend_tensor_get_n(const struct ggml_tensor * const * tensors, void 
         } else if (buf->buft != tensor_buf->buft) {
             same_buft = false;
         }
+    }
+
+    if (const char * e = getenv("LLAMA_CKPT_DIAG"); e && atoi(e)) {
+        fprintf(stderr, "CKPT_DIAG get_n same_buft=%d get_tensor_n=%d\n", (int) same_buft, (int) (buf->iface.get_tensor_n != NULL));
     }
 
     if (same_buft && buf->iface.get_tensor_n != NULL) {
@@ -746,9 +759,17 @@ void ggml_backend_tensor_get_n(const struct ggml_tensor * const * tensors, void 
     size_t base_offset = 0, size = 0, stride_tensor = 0, stride_data = 0;
     if (ggml_backend_tensor_batch_is_2d(tensors, offsets, sizes, data_offsets, n_tensors,
                 &base_offset, &size, &stride_tensor, &stride_data)) {
+        if (const char * e = getenv("LLAMA_CKPT_DIAG"); e && atoi(e)) {
+            fprintf(stderr, "CKPT_DIAG get_n 2d n_copies=%zu size=%zu stride_tensor=%zu stride_data=%zu get_tensor_2d=%d\n",
+                    n_tensors, size, stride_tensor, stride_data, (int) (buf->iface.get_tensor_2d != NULL));
+        }
         ggml_backend_tensor_get_2d(tensors[0], data_ptrs[0], base_offset, size,
                 n_tensors, stride_tensor, stride_data);
         return;
+    }
+
+    if (const char * e = getenv("LLAMA_CKPT_DIAG"); e && atoi(e)) {
+        fprintf(stderr, "CKPT_DIAG get_n fallback n_tensors=%zu\n", n_tensors);
     }
 
     for (size_t i = 0; i < n_tensors; i++) {

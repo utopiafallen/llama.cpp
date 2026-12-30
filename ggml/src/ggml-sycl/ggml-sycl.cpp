@@ -1095,14 +1095,32 @@ static bool ggml_sycl_buffer_download_staged(ggml_backend_sycl_buffer_context * 
         return false;
     }
     sycl::queue & q = *ctx->stream;
+    const char * ckpt_diag_env = getenv("LLAMA_CKPT_DIAG");
+    const bool ckpt_diag = ckpt_diag_env && atoi(ckpt_diag_env);
     if (ctx->download_staging == nullptr) {
-        ctx->download_staging = (char *) sycl::malloc_host(n_max * chunk, q);
+        if (ckpt_diag) {
+            fprintf(stderr, "CKPT_DIAG download_staged malloc_host size=%zu\n", n_max * chunk);
+        }
+        try {
+            ctx->download_staging = (char *) sycl::malloc_host(n_max * chunk, q);
+        } catch (const std::exception & e) {
+            if (ckpt_diag) {
+                fprintf(stderr, "CKPT_DIAG download_staged malloc_host error=%s\n", e.what());
+            }
+            throw;
+        }
+        if (ckpt_diag) {
+            fprintf(stderr, "CKPT_DIAG download_staged malloc_host result=%p\n", (void *) ctx->download_staging);
+        }
         if (ctx->download_staging == nullptr) {
             return false;
         }
     }
     const size_t n_chnk = (size + chunk - 1) / chunk;
     const size_t n_work = std::min(n_max, n_chnk);
+    if (ckpt_diag) {
+        fprintf(stderr, "CKPT_DIAG download_staged size=%zu n_chnk=%zu n_work=%zu\n", size, n_chnk, n_work);
+    }
 
     std::atomic<size_t> next{ 0 };
     auto work = [&](size_t w) {
